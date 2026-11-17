@@ -796,6 +796,10 @@ static void handle_rootd_client(int cfd) {
             close(cfd);
             return;
         }
+        int sndbuf = 512 * 1024;
+        int rcvbuf = 512 * 1024;
+        setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+        setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
         int fl = fcntl(cfd, F_GETFL, 0);
         if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
         s->client_fd = cfd;

@@ -15,10 +15,7 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.text.Editable
 import android.text.InputType
-import android.text.Selection
-import android.text.SpannableStringBuilder
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.ActionMode
@@ -111,6 +108,8 @@ class GhosttyTerminalView @JvmOverloads constructor(
 
     var onTerminalResize: ((cols: Int, rows: Int, cellW: Int, cellH: Int) -> Unit)? = null
     var onStickyModifiersChanged: ((ctrl: Boolean, alt: Boolean) -> Unit)? = null
+    var onRequestOpenDrawer: (() -> Unit)? = null
+    var onFontSizeChanged: ((Float) -> Unit)? = null
 
     private var session: GhosttySession? = null
     private var snapshot: TerminalSnapshot? = null
@@ -125,12 +124,21 @@ class GhosttyTerminalView @JvmOverloads constructor(
     private var rows = 24
     private var pendingResizeRunnable: Runnable? = null
     private var imeAnimating = false
+    private var isScaling = false
     private val exclusionRects = listOf(Rect())
+
+    private var edgeSwipeStartX = 0f
+    private var edgeSwipeStartY = 0f
+    private var trackingLeftEdgeSwipe = false
+    private var edgeSwipeTriggered = false
 
     private var composingText: String = ""
     private var selectionMode = false
     private var actionMode: ActionMode? = null
     private var scrollAccumY = 0f
+
+    private var rowBatchChars = CharArray(512)
+    private val singleCharBuf = CharArray(1)
 
     private val bgPaint = Paint()
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
@@ -141,13 +149,12 @@ class GhosttyTerminalView @JvmOverloads constructor(
     private val boldItalicTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD_ITALIC)
     private val decorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val composingBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xEE1F2937.toInt() }
-    private val composingBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val composingUnderlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2f
+        strokeWidth = 3f
         color = 0xFF58A6FF.toInt()
     }
-    private val composingTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val composingTextPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
         typeface = Typeface.MONOSPACE
         color = 0xFFE6EDF3.toInt()
     }
@@ -166,16 +173,32 @@ class GhosttyTerminalView @JvmOverloads constructor(
             session?.sendKey(GhosttyNative.KEY_ACTION_PRESS, gk, mods, lower, txt)
         },
         commitPlainText = { txt ->
-            session?.pasteText(txt, isClipboard = false)
+            session?.let { s ->
+                s.writeBytes(txt.toByteArray(Charsets.UTF_8))
+                s.scrollToBottom()
+            }
         },
     )
 
     private val scaleDetector = ScaleGestureDetector(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                setFontSizeSp((fontSizeSp * detector.scaleFactor).coerceIn(8f, 32f))
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                isScaling = true
+                scrollAccumY = 0f
+                pendingResizeRunnable?.let { mainHandler.removeCallbacks(it) }
                 return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                setFontSizeSp((fontSizeSp * detector.scaleFactor).coerceIn(8f, 32f), deferResize = true)
+                return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                isScaling = false
+                scrollAccumY = 0f
+                scheduleDebouncedResize()
             }
         },
     )
@@ -325,11 +348,18 @@ class GhosttyTerminalView @JvmOverloads constructor(
     }
 
     fun setFontSizeSp(sp: Float) {
+        setFontSizeSp(sp, deferResize = false)
+    }
+
+    private fun setFontSizeSp(sp: Float, deferResize: Boolean) {
         val clamped = sp.coerceIn(8f, 32f)
         if (abs(clamped - fontSizeSp) < 0.05f) return
         fontSizeSp = clamped
         updateFontMetrics()
-        scheduleDebouncedResize()
+        onFontSizeChanged?.invoke(fontSizeSp)
+        if (!deferResize && !isScaling) {
+            scheduleDebouncedResize()
+        }
         invalidate()
     }
 
@@ -376,7 +406,7 @@ class GhosttyTerminalView @JvmOverloads constructor(
     private fun updateFontMetrics() {
         val px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp, resources.displayMetrics)
         textPaint.textSize = px
-        composingTextPaint.textSize = px * 0.92f
+        composingTextPaint.textSize = px
         val fm = textPaint.fontMetrics
         cellWidth = max(4f, textPaint.measureText("M"))
         cellHeight = max(8f, kotlin.math.ceil((fm.descent - fm.ascent + fm.leading).toDouble()).toFloat())
@@ -397,9 +427,9 @@ class GhosttyTerminalView @JvmOverloads constructor(
 
     private fun scheduleDebouncedResize() {
         pendingResizeRunnable?.let { mainHandler.removeCallbacks(it) }
-        if (width <= 0 || height <= 0 || imeAnimating) return
+        if (width <= 0 || height <= 0 || imeAnimating || isScaling) return
         val r = Runnable {
-            if (imeAnimating || width <= 0 || height <= 0) return@Runnable
+            if (imeAnimating || isScaling || width <= 0 || height <= 0) return@Runnable
             val newCols = max(10, floor((width / cellWidth).toDouble()).toInt())
             val newRows = max(4, floor((height / cellHeight).toDouble()).toInt())
             if (newCols != cols || newRows != rows) {
@@ -426,32 +456,24 @@ class GhosttyTerminalView @JvmOverloads constructor(
         return GhosttyInputConnection(this)
     }
 
-    private inner class GhosttyInputConnection(targetView: View) : BaseInputConnection(targetView, true) {
-        private val editableBuffer: Editable = SpannableStringBuilder(" ").also {
-            Selection.setSelection(it, 1)
+    private inner class GhosttyInputConnection(targetView: View) : BaseInputConnection(targetView, false) {
+        override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
+            return if (n > 0) " " else ""
         }
 
-        override fun getEditable(): Editable = editableBuffer
-
-        private fun resetSentinel() {
-            editableBuffer.replace(0, editableBuffer.length, " ")
-            Selection.setSelection(editableBuffer, 1)
-        }
+        override fun getTextAfterCursor(n: Int, flags: Int): CharSequence = ""
 
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
             composingText = text?.toString() ?: ""
             invalidate()
-            return super.setComposingText(text, newCursorPosition)
+            return true
         }
 
         override fun finishComposingText(): Boolean {
-            val pending = composingText
-            if (pending.isNotEmpty()) {
+            if (composingText.isNotEmpty()) {
                 composingText = ""
-                imeTranslator.handleCommitText(pending)
                 invalidate()
             }
-            resetSentinel()
             return true
         }
 
@@ -461,19 +483,27 @@ class GhosttyTerminalView @JvmOverloads constructor(
             if (str.isNotEmpty()) {
                 imeTranslator.handleCommitText(str)
             }
-            resetSentinel()
             invalidate()
             return true
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-            if (imeTranslator.handleDeleteSurroundingText(beforeLength, composingText.isEmpty())) {
-                resetSentinel()
+            if (beforeLength > 0) {
+                if (composingText.isNotEmpty()) {
+                    composingText = ""
+                    invalidate()
+                }
+                imeTranslator.handleDeleteSurroundingText(beforeLength, composingEmpty = true)
                 return true
             }
-            val ok = super.deleteSurroundingText(beforeLength, afterLength)
-            if (editableBuffer.isEmpty()) resetSentinel()
-            return ok
+            return super.deleteSurroundingText(beforeLength, afterLength)
+        }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            if (beforeLength > 0) {
+                return deleteSurroundingText(beforeLength, afterLength)
+            }
+            return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
         }
 
         override fun sendKeyEvent(event: KeyEvent): Boolean {
@@ -519,15 +549,68 @@ class GhosttyTerminalView @JvmOverloads constructor(
         return false
     }
 
+    private fun dpToPx(dp: Float): Float {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, resources.displayMetrics)
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        val edgeThresholdPx = dpToPx(24f)
+        val swipeTriggerPx = dpToPx(36f)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                edgeSwipeStartX = event.x
+                edgeSwipeStartY = event.y
+                edgeSwipeTriggered = false
+                trackingLeftEdgeSwipe = event.pointerCount == 1 && event.x < edgeThresholdPx
+                if (!trackingLeftEdgeSwipe) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                trackingLeftEdgeSwipe = false
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+        }
+
         scaleDetector.onTouchEvent(event)
-        if (scaleDetector.isInProgress) return true
-        if (event.actionMasked == MotionEvent.ACTION_UP) {
-            scrollAccumY = 0f
-            if (selectionMode) {
-                val col = (event.x / cellWidth).toInt().coerceIn(0, max(0, cols - 1))
-                val row = (event.y / cellHeight).toInt().coerceIn(0, max(0, rows - 1))
-                session?.selectionGesture(GhosttyNative.SEL_RELEASE, col, row, event.x, event.y, height)
+        if (isScaling || scaleDetector.isInProgress) {
+            trackingLeftEdgeSwipe = false
+            return true
+        }
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                if (trackingLeftEdgeSwipe && !edgeSwipeTriggered && event.pointerCount == 1) {
+                    val dx = event.x - edgeSwipeStartX
+                    val dy = event.y - edgeSwipeStartY
+                    if (dx > swipeTriggerPx && abs(dx) > abs(dy) * 1.5f) {
+                        edgeSwipeTriggered = true
+                        trackingLeftEdgeSwipe = false
+                        onRequestOpenDrawer?.invoke()
+                        return true
+                    }
+                    if (abs(dy) > swipeTriggerPx && abs(dy) > abs(dx)) {
+                        trackingLeftEdgeSwipe = false
+                    }
+                }
+                if (edgeSwipeTriggered) return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (edgeSwipeTriggered) {
+                    edgeSwipeTriggered = false
+                    trackingLeftEdgeSwipe = false
+                    scrollAccumY = 0f
+                    return true
+                }
+                trackingLeftEdgeSwipe = false
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    scrollAccumY = 0f
+                    if (selectionMode) {
+                        val col = (event.x / cellWidth).toInt().coerceIn(0, max(0, cols - 1))
+                        val row = (event.y / cellHeight).toInt().coerceIn(0, max(0, rows - 1))
+                        session?.selectionGesture(GhosttyNative.SEL_RELEASE, col, row, event.x, event.y, height)
+                    }
+                }
             }
         }
         return gestureDetector.onTouchEvent(event) || super.onTouchEvent(event)
@@ -653,15 +736,37 @@ class GhosttyTerminalView @JvmOverloads constructor(
         }
 
         // 2. Foreground glyphs, procedural Box-Drawing/Braille, and text decorations
+        if (rowBatchChars.size < snapCols) {
+            rowBatchChars = CharArray(snapCols)
+        }
         for (r in 0 until snapRows) {
             val rowTop = r * ch
             val rowBaseline = rowTop + baselineOffset
+            var batchLen = 0
+            var batchStartCol = 0
+            var batchFg = 0
+            var batchBold = false
+            var batchItalic = false
+
+            fun flushBatch() {
+                while (batchLen > 0 && rowBatchChars[batchLen - 1] == ' ') {
+                    batchLen--
+                }
+                if (batchLen > 0) {
+                    applyTextTypeface(batchBold, batchItalic)
+                    textPaint.color = batchFg
+                    canvas.drawText(rowBatchChars, 0, batchLen, batchStartCol * cw, rowBaseline, textPaint)
+                }
+                batchLen = 0
+            }
+
             for (c in 0 until snapCols) {
                 val flags = snap.cellFlags(r, c)
                 val wide = (flags ushr GhosttyNative.SNAP_FLAG_WIDE_SHIFT) and 0x3
                 if (wide == GhosttyNative.CELL_WIDE_SPACER_TAIL ||
                     wide == GhosttyNative.CELL_WIDE_SPACER_HEAD
                 ) {
+                    flushBatch()
                     continue
                 }
 
@@ -676,29 +781,69 @@ class GhosttyTerminalView @JvmOverloads constructor(
                 val cellX = c * cw
                 val spanW = if (wide == GhosttyNative.CELL_WIDE_WIDE) cw * 2f else cw
                 val cpOrPool = snap.cellCodepointOrPool(r, c)
+                val isBold = (flags and GhosttyNative.SNAP_FLAG_BOLD) != 0
+                val isItalic = (flags and GhosttyNative.SNAP_FLAG_ITALIC) != 0
 
                 if ((flags and GhosttyNative.SNAP_FLAG_INVISIBLE) == 0 && cpOrPool != 0) {
-                    if (cpOrPool > 0 && BoxDrawingRenderer.isProcedural(cpOrPool)) {
-                        BoxDrawingRenderer.draw(canvas, cpOrPool, cellX, rowTop, spanW, ch, fg, decorPaint)
-                    } else if (cpOrPool != 0x20) {
-                        val textStr = if (cpOrPool > 0) {
-                            String(Character.toChars(cpOrPool))
-                        } else {
-                            snap.readGraphemeFromPool(cpOrPool)
-                        }
-                        if (textStr.isNotEmpty() && textStr != " ") {
-                            val isBold = (flags and GhosttyNative.SNAP_FLAG_BOLD) != 0
-                            val isItalic = (flags and GhosttyNative.SNAP_FLAG_ITALIC) != 0
-                            textPaint.typeface = when {
-                                isBold && isItalic -> boldItalicTypeface
-                                isBold -> boldTypeface
-                                isItalic -> italicTypeface
-                                else -> Typeface.MONOSPACE
+                    if (wide == GhosttyNative.CELL_WIDE_NARROW && cpOrPool in 0x20..0x7E) {
+                        if (batchLen > 0) {
+                            if (fg == batchFg && isBold == batchBold && isItalic == batchItalic) {
+                                rowBatchChars[batchLen++] = cpOrPool.toChar()
+                            } else {
+                                flushBatch()
+                                if (cpOrPool != 0x20) {
+                                    batchStartCol = c
+                                    batchFg = fg
+                                    batchBold = isBold
+                                    batchItalic = isItalic
+                                    rowBatchChars[0] = cpOrPool.toChar()
+                                    batchLen = 1
+                                }
                             }
+                        } else if (cpOrPool != 0x20) {
+                            batchStartCol = c
+                            batchFg = fg
+                            batchBold = isBold
+                            batchItalic = isItalic
+                            rowBatchChars[0] = cpOrPool.toChar()
+                            batchLen = 1
+                        }
+                    } else {
+                        flushBatch()
+                        if (cpOrPool > 0 && BoxDrawingRenderer.isProcedural(cpOrPool)) {
+                            BoxDrawingRenderer.draw(canvas, cpOrPool, cellX, rowTop, spanW, ch, fg, decorPaint)
+                        } else if (cpOrPool != 0x20) {
+                            applyTextTypeface(isBold, isItalic)
                             textPaint.color = fg
-                            canvas.drawText(textStr, cellX, rowBaseline, textPaint)
+                            if (cpOrPool in 1..0xFFFF && !Character.isSurrogate(cpOrPool.toChar())) {
+                                singleCharBuf[0] = cpOrPool.toChar()
+                                val drawX = if (wide == GhosttyNative.CELL_WIDE_WIDE) {
+                                    val adv = textPaint.measureText(singleCharBuf, 0, 1)
+                                    cellX + max(0f, (spanW - adv) * 0.5f)
+                                } else {
+                                    cellX
+                                }
+                                canvas.drawText(singleCharBuf, 0, 1, drawX, rowBaseline, textPaint)
+                            } else {
+                                val textStr = if (cpOrPool > 0) {
+                                    String(Character.toChars(cpOrPool))
+                                } else {
+                                    snap.readGraphemeFromPool(cpOrPool)
+                                }
+                                if (textStr.isNotEmpty() && textStr != " ") {
+                                    val drawX = if (wide == GhosttyNative.CELL_WIDE_WIDE) {
+                                        val adv = textPaint.measureText(textStr)
+                                        cellX + max(0f, (spanW - adv) * 0.5f)
+                                    } else {
+                                        cellX
+                                    }
+                                    canvas.drawText(textStr, drawX, rowBaseline, textPaint)
+                                }
+                            }
                         }
                     }
+                } else {
+                    flushBatch()
                 }
 
                 // Underlines, strikethrough, overline
@@ -727,6 +872,7 @@ class GhosttyTerminalView @JvmOverloads constructor(
                     canvas.drawLine(cellX, rowTop + 1f, cellX + spanW, rowTop + 1f, decorPaint)
                 }
             }
+            flushBatch()
         }
 
         // 3. Cursor
@@ -736,7 +882,8 @@ class GhosttyTerminalView @JvmOverloads constructor(
             val cColor = if (snap.cursorColorArgb != 0) snap.cursorColorArgb else 0xFF58A6FF.toInt()
             val cLeft = cx * cw
             val cTop = cy * ch
-            val cWidth = if (snap.cursorWideTail) cw * 2f else cw
+            val cellWide = (snap.cellFlags(cy, cx) ushr GhosttyNative.SNAP_FLAG_WIDE_SHIFT) and 0x3
+            val cWidth = if (cellWide == GhosttyNative.CELL_WIDE_WIDE || snap.cursorWideTail) cw * 2f else cw
             cursorPaint.color = cColor
             when (snap.cursorStyle) {
                 GhosttyNative.CURSOR_BAR -> {
@@ -761,19 +908,18 @@ class GhosttyTerminalView @JvmOverloads constructor(
             }
         }
 
-        // 4. Inline Chinese IME composing preview bubble
+        // 4. Inline IME composing text at cursor (single-color defBg + thin bottom accent underline)
         if (composingText.isNotEmpty() && cx >= 0 && cy >= 0) {
-            val padH = 12f
-            val padV = 6f
             val textW = composingTextPaint.measureText(composingText)
-            val boxW = textW + padH * 2
-            val boxH = ch + padV * 2
-            val bx = (cx * cw).coerceIn(4f, max(4f, width - boxW - 4f))
-            val by = if (cy > 0) (cy * ch - boxH - 4f) else (cy + 1) * ch + 4f
-            val rect = RectF(bx, by, bx + boxW, by + boxH)
-            canvas.drawRoundRect(rect, 8f, 8f, composingBgPaint)
-            canvas.drawRoundRect(rect, 8f, 8f, composingBorderPaint)
-            canvas.drawText(composingText, bx + padH, by + padV + baselineOffset, composingTextPaint)
+            val bx = (cx * cw).coerceIn(0f, max(0f, width - textW))
+            val by = cy * ch
+            bgPaint.color = defBg
+            canvas.drawRect(bx, by, bx + textW, by + ch, bgPaint)
+            composingTextPaint.color = snap.defaultFgArgb
+            canvas.drawText(composingText, bx, by + baselineOffset, composingTextPaint)
+            val ulY = by + ch - max(1.5f, ch * 0.06f)
+            composingUnderlinePaint.strokeWidth = max(2f, ch * 0.07f)
+            canvas.drawLine(bx, ulY, bx + textW, ulY, composingUnderlinePaint)
         }
 
         // 5. Scrollbar indicator when scrolled back or history exists
@@ -790,7 +936,24 @@ class GhosttyTerminalView @JvmOverloads constructor(
         }
     }
 
+    private fun applyTextTypeface(isBold: Boolean, isItalic: Boolean) {
+        textPaint.typeface = when {
+            isBold && isItalic -> boldItalicTypeface
+            isBold -> boldTypeface
+            isItalic -> italicTypeface
+            else -> Typeface.MONOSPACE
+        }
+    }
+
     private fun resolveCellBg(snap: TerminalSnapshot, r: Int, c: Int, flags: Int): Int {
+        val wide = (flags ushr GhosttyNative.SNAP_FLAG_WIDE_SHIFT) and 0x3
+        if (wide == GhosttyNative.CELL_WIDE_SPACER_TAIL && c > 0) {
+            return resolveCellBgSimple(snap, r, c - 1, snap.cellFlags(r, c - 1))
+        }
+        return resolveCellBgSimple(snap, r, c, flags)
+    }
+
+    private fun resolveCellBgSimple(snap: TerminalSnapshot, r: Int, c: Int, flags: Int): Int {
         if ((flags and GhosttyNative.SNAP_FLAG_SELECTED) != 0) return 0xFF264F78.toInt()
         return if ((flags and GhosttyNative.SNAP_FLAG_INVERSE) != 0) {
             snap.cellFgArgb(r, c)

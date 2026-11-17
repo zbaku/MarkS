@@ -312,7 +312,7 @@ private fun MarkSTerminalApp() {
 
     ModalNavigationDrawer(
         drawerState = drawerState,
-        gesturesEnabled = true,
+        gesturesEnabled = drawerState.isOpen,
         drawerContent = {
             SessionDrawerContent(
                 sessions = sessionItems,
@@ -393,6 +393,12 @@ private fun MarkSTerminalApp() {
                 factory = { ctx ->
                     GhosttyTerminalView(ctx).apply {
                         terminalViewRef = this
+                        onRequestOpenDrawer = {
+                            scope.launch { drawerState.open() }
+                        }
+                        onFontSizeChanged = { newSp ->
+                            fontSizeSp = newSp
+                        }
                         onStickyModifiersChanged = { c, a ->
                             ctrlActive = c
                             altActive = a

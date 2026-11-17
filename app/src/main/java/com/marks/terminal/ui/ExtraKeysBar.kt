@@ -50,6 +50,7 @@ data class ExtraKeySpec(
 )
 
 private val page1Row1 = listOf(
+    ExtraKeySpec("☰", ExtraKeyAction.OpenDrawer),
     ExtraKeySpec("Esc", ExtraKeyAction.Key(GhosttyNative.KEY_ESCAPE)),
     ExtraKeySpec("/", ExtraKeyAction.Text("/")),
     ExtraKeySpec("-", ExtraKeyAction.Text("-")),
@@ -68,6 +69,7 @@ private val page1Row2 = listOf(
     ExtraKeySpec("↓", ExtraKeyAction.Key(GhosttyNative.KEY_ARROW_DOWN), repeatable = true),
     ExtraKeySpec("→", ExtraKeyAction.Key(GhosttyNative.KEY_ARROW_RIGHT), repeatable = true),
     ExtraKeySpec("PgDn", ExtraKeyAction.Key(GhosttyNative.KEY_PAGE_DOWN)),
+    ExtraKeySpec("粘贴", ExtraKeyAction.Paste),
     ExtraKeySpec("⌨", ExtraKeyAction.ToggleIme),
 )
 
@@ -191,7 +193,7 @@ private fun ExtraKeyCap(
         Text(
             text = spec.label,
             color = fg,
-            fontSize = if (spec.label.length > 3) 10.5.sp else 12.sp,
+            fontSize = if (spec.label.length > 3) 9.5.sp else 12.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,

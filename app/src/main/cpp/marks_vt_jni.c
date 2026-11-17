@@ -14,6 +14,7 @@
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -71,6 +72,7 @@ typedef struct {
 
     volatile bool render_hold;
     uint64_t hold_start_ns;
+    _Atomic bool frame_dirty_notified;
 
     JavaVM *jvm;
     jobject listener_ref;
@@ -143,11 +145,15 @@ static jstring new_jstring_utf8_len(JNIEnv *env, const uint8_t *ptr, size_t len)
 }
 
 static void notify_frame_dirty(marks_vt_session_t *s) {
+    if (!s || !s->listener_ref || !s->mid_onFrameDirty) return;
+    if (atomic_exchange(&s->frame_dirty_notified, true)) return;
     bool attached = false;
     JNIEnv *env = get_jni_env(s, &attached);
-    if (env && s->listener_ref && s->mid_onFrameDirty) {
+    if (env) {
         (*env)->CallVoidMethod(env, s->listener_ref, s->mid_onFrameDirty);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    } else {
+        atomic_store(&s->frame_dirty_notified, false);
     }
     release_jni_env(s, attached);
 }
@@ -173,7 +179,7 @@ static void on_render_hold(GhosttyTerminal terminal, void *userdata, bool held) 
         s->render_hold = true;
     } else {
         s->render_hold = false;
-        notify_frame_dirty(s);
+        atomic_store(&s->frame_dirty_notified, false);
     }
 }
 
@@ -389,6 +395,19 @@ static void *reader_thread_fn(void *arg) {
     marks_vt_session_t *s = (marks_vt_session_t *)arg;
     uint8_t buf[32768];
 
+    JNIEnv *reader_env = NULL;
+    bool reader_attached = false;
+    if (s->jvm) {
+        jint rc = (*s->jvm)->GetEnv(s->jvm, (void **)&reader_env, JNI_VERSION_1_6);
+        if (rc == JNI_EDETACHED) {
+            if ((*s->jvm)->AttachCurrentThread(s->jvm, &reader_env, NULL) == JNI_OK) {
+                reader_attached = true;
+            } else {
+                reader_env = NULL;
+            }
+        }
+    }
+
     while (!s->stop_requested && s->sock_fd >= 0) {
         int timeout_ms = 250;
         if (s->render_hold) {
@@ -441,13 +460,13 @@ static void *reader_thread_fn(void *arg) {
         notify_frame_dirty(s);
     }
 
-    bool attached = false;
-    JNIEnv *env = get_jni_env(s, &attached);
-    if (env && s->listener_ref && s->mid_onSessionClosed) {
-        (*env)->CallVoidMethod(env, s->listener_ref, s->mid_onSessionClosed);
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (reader_env && s->listener_ref && s->mid_onSessionClosed) {
+        (*reader_env)->CallVoidMethod(reader_env, s->listener_ref, s->mid_onSessionClosed);
+        if ((*reader_env)->ExceptionCheck(reader_env)) (*reader_env)->ExceptionClear(reader_env);
     }
-    release_jni_env(s, attached);
+    if (reader_attached && s->jvm) {
+        (*s->jvm)->DetachCurrentThread(s->jvm);
+    }
     return NULL;
 }
 
@@ -611,6 +630,11 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeAttachSocketFd(
     marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
     if (!s || sock_fd < 0) return JNI_FALSE;
 
+    int sndbuf = 512 * 1024;
+    int rcvbuf = 512 * 1024;
+    setsockopt(sock_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    setsockopt(sock_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    atomic_store(&s->frame_dirty_notified, false);
     s->stop_requested = false;
     s->sock_fd = sock_fd;
     if (pthread_create(&s->reader_thread, NULL, reader_thread_fn, s) != 0) {
@@ -687,6 +711,8 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeUpdateAndPackSnapshot(
     bool mouse_tracking = false;
     bool has_selection = false;
     GhosttySelection active_sel = {0};
+
+    atomic_store(&s->frame_dirty_notified, false);
 
     pthread_mutex_lock(&s->lock);
     GhosttyResult r_begin = ghostty_render_state_begin_update(s->render_state, s->terminal);
@@ -1150,5 +1176,9 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeIsRenderHeld(
     if (s->render_hold && (monotonic_ns() - s->hold_start_ns >= RENDER_HOLD_WATCHDOG_NS)) {
         s->render_hold = false;
     }
-    return s->render_hold ? JNI_TRUE : JNI_FALSE;
+    if (s->render_hold) {
+        atomic_store(&s->frame_dirty_notified, false);
+        return JNI_TRUE;
+    }
+    return JNI_FALSE;
 }

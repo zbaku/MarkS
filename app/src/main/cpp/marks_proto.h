@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -28,6 +29,12 @@ static inline int marks_write_all(int fd, const void *buf, size_t len) {
         ssize_t n = write(fd, p + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                int prc = poll(&pfd, 1, 1000);
+                if (prc > 0 && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) continue;
+                if (prc < 0 && errno == EINTR) continue;
+            }
             return -1;
         }
         off += (size_t)n;
