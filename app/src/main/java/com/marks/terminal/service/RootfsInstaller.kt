@@ -5,6 +5,7 @@ import android.util.Log
 import com.marks.terminal.BuildConfig
 import java.io.File
 import java.io.IOException
+import java.util.zip.GZIPInputStream
 
 /**
  * Extracts the bundled Ubuntu 26.04.1 LTS base archive into <filesDir>/rootfs
@@ -57,8 +58,8 @@ object RootfsInstaller {
             }
 
             val rootfsPath = rootfs.absolutePath
-            val tarFlag = if (isGzip) "-xzf" else "-xf"
-            val tarCmd = "mkdir -p '$rootfsPath' && /system/bin/tar --numeric-owner $tarFlag - -C '$rootfsPath'"
+            val rootdBin = File(context.applicationInfo.nativeLibraryDir, "libmarks_rootd.so").absolutePath
+            val tarCmd = "rm -rf '$rootfsPath' && mkdir -p '$rootfsPath' && '$rootdBin' --extract-tar - '$rootfsPath'"
 
             val proc = ProcessBuilder(suBin, "-c", tarCmd)
                 .redirectErrorStream(true)
@@ -74,7 +75,9 @@ object RootfsInstaller {
             }.apply { start() }
 
             var totalBytes = 0L
-            context.assets.open(assetName).use { inp ->
+            val rawStream = context.assets.open(assetName)
+            val tarStream = if (isGzip) GZIPInputStream(rawStream, 65536) else rawStream
+            tarStream.use { inp ->
                 proc.outputStream.use { out ->
                     val buf = ByteArray(65536)
                     var lastMb = -1L
