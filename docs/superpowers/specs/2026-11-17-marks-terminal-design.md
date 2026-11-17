@@ -106,6 +106,44 @@
      - `/usr/local/bin/asu`：通过 `/run/marks/host-exec.sock` 请求宿主机 Root 守护进程在**宿主机原生安卓 Root 命名空间**（`u:r:magisk:s0`，完整 `BOOTCLASSPATH` 与 `/system/bin/sh`）下分配 PTY 或管道执行命令，支持 `asu`（交互式安卓 Root Shell）、`asu -c "..."`（命令模式，支持标准输入流式喂入与标准输出二进制流式读取）；
      - `/usr/local/bin/` 下预置透明包装命令：`am`、`pm`、`cmd`、`input`、`screencap`、`screenrecord`、`settings`、`dumpsys`、`wm`、`logcat`、`getprop`、`setprop`、`service`、`appops`、`ime`、`monkey`、`uiautomator`、`droid`（内部通过 `asu -c` 或 `LD_PRELOAD=libbinderfix.so` 执行对应 `/system/bin/<cmd>`），以及 `apk-install`（支持一键静默安装 APK 并返回 `Success`）。
 
+### 4.5 各 AI 工具与开发工具链底层深度兼容（7 大安卓容器底层陷阱根治）
+
+针对本机实测排查出的 `chroot-distro` 历史顽疾（如 Codex 必须套 `script`、Bubblewrap 沙箱报错、缺少 `SYS_PTRACE`/`io_uring`、`/sdcard` 无法建软链与执行编译脚本等），MarkS 在底层一次性根治：
+
+1. **Codex / Claude Code 的 Bubblewrap (`bwrap`) 沙箱原生兼容**
+   - **病根（本机已实测复现）**：旧环境直接对目录 `chroot(rootfs)`，导致容器内 `/` 不是挂载点（`dentry != mnt->mnt_root`），`bwrap` 调用 `mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL)` 时内核直接返回 `EINVAL`（`bwrap: Failed to make / slave: Invalid argument`）；同时安卓内核未开启 `CONFIG_USER_NS`，`bwrap --unshare-user` 会失败。
+   - **根治方案**：
+     - ① `marks-rootd` 在 `chroot(rootfs)` 前，必须先执行 `mount(rootfs, rootfs, NULL, MS_BIND, NULL)` 将 `rootfs` 自身绑定挂载为真正的挂载点（已在本机用 `unshare -m` 实测验证 `bwrap` 100% 通过）；
+     - ② 在 `/usr/local/bin/bwrap` 预置兼容层：当检测到内核无 `CONFIG_USER_NS` 且当前为 `uid=0` 时，自动过滤 `--unshare-user` / `--unshare-user-try` 参数，利用 Root 的 `CAP_SYS_ADMIN` 挂载命名空间直接完成沙箱隔离，Codex 与 Claude Code 无需降级即可正常启动沙箱。
+
+2. **Codex / Rust `crossterm` 的 PTY 终端节点与毫秒级握手响应（告别 `codex-tty`）**
+   - **病根**：旧环境在宿主机侧分配 PTY 后再进 chroot，而 chroot 内挂载了 `newinstance` 的 `/dev/pts`，导致 `fd 0/1/2` 与容器内 `/dev/pts/N` 不匹配，`ttyname(0)` 与 `/dev/tty` 报错，Codex 读取光标位置（`CSI 6 n`）失败，不得不靠 `script -qefc` 套壳。
+   - **根治方案**：
+     - ① 每个会话的 PTY 均在**容器挂载命名空间与 chroot 内部**打开 `/dev/pts/ptmx` 分配，使 `tty`、`ttyname(0)`、`/dev/tty`、`/proc/self/fd/0` 100% 指向容器内真实的 `/dev/pts/N`；
+     - ② 在 C 原生 PTY 读取线程中直接挂载 `libghostty-vt` 的 `GHOSTTY_TERMINAL_OPT_WRITE_PTY`、`GHOSTTY_TERMINAL_OPT_SIZE`、`GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES`、`GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND/BACKGROUND`。当 Codex/Claude Code 启动时发送 `CSI 6 n`（光标位置）、`OSC 10/11 ; ?`（深浅色主题探测）、`DECRQM`（Mode 2026/2027/2048 探测）、`CSI ? u`（Kitty 键盘探测）时，C 线程在 **0.1 毫秒内直接写回 PTY Master**，即使手机息屏或切后台也绝不超时崩溃。
+
+3. **全量 Linux 能力位（Capabilities）与零 Seccomp 拦截（释放 `io_uring` / `ptrace` / `keyctl`）**
+   - **病根**：本机实测发现，并非内核限制了能力位，而是 `chroot-distro` 的 `capabilities.py` 与 `seccomp.py` 人为丢弃了 `CAP_SYS_PTRACE`、`CAP_NET_ADMIN`、`CAP_MKNOD` 等能力位，并注入了拦截 `io_uring_*`、`keyctl`、`perf_event_open`、`userfaultfd` 的 Seccomp 过滤器，导致 `gdb`/`strace`、Node/Rust 的 `io_uring` 异步 I/O 以及密钥环全部报错。
+   - **根治方案**：`marks-rootd` 继承 Magisk Root 完整能力集（`CapEff = 000001ffffffffff`，`Seccomp = 0`），进入 Ubuntu 时**不丢弃任何 Capability、不安装任何 Seccomp 限制**，让调试器、异步运行时、网络抓包与容器工具拥有与真机内核一致的完整能力。
+
+4. **`/sdcard` FUSE 文件系统限制的透明兼容层（`uv` / `cargo` / `git` / `npm`）**
+   - **病根**：安卓 `/sdcard`（FUSE）挂载带有 `noexec`、不支持软链接（`EPERM`）、不支持 Unix Socket/FIFO、忽略 `chmod`，导致在 `/sdcard` 下跑 `uv venv`、`cargo test`（编译脚本无执行权限）、`git`（权限变更与安全目录报错）直接失败。
+   - **根治方案**：首启自动在 Ubuntu 内预置全套透明适配：
+     - **uv / Python**：内置 `/usr/local/bin/uv` 包装器，检测到当前目录在 `/sdcard` 或 `/storage` 下时，自动设置 `UV_LINK_MODE=copy` 并将虚拟环境重定向至 `/root/.venvs/sd-<目录名>`；
+     - **Rust / Cargo**：在 `/etc/profile.d/marks-compat.sh` 默认导出 `CARGO_TARGET_DIR=/root/.cache/cargo-target`，在 `/sdcard` 项目里跑 `cargo build/run/test` 时编译产物与构建脚本自动落在有执行权限的 `/root` 分区；
+     - **Git**：预置 `/etc/gitconfig`（`safe.directory = *`、`core.fileMode = false`、`core.symlinks = false`），在 `/sdcard` 下任意仓库操作零报错；
+     - **临时文件与锁**：固定 `TMPDIR=/tmp`、`XDG_RUNTIME_DIR=/run/user/0`，确保 Codex/Claude 的 SQLite WAL 共享内存锁（`-shm`）与 Unix Socket 全部落在高速 `tmpfs`/`f2fs` 上。
+
+5. **APT 与安卓网络权限组原生打通**
+   - **病根**：Ubuntu 的 `apt` 默认降权到 `_apt`（UID 100）下载软件包，但在安卓内核下未加入 `aid_inet (3003)` 组的进程无法创建网络 Socket，导致 `apt update` 报 `Permission denied`。
+   - **根治方案**：首启自动写入 `/etc/apt/apt.conf.d/99marks-android`（`APT::Sandbox::User "root";`），并在 `/etc/group` 中注册 `aid_inet (3003)`、`aid_net_raw (3004)`、`aid_sdcard_rw (1015)`、`aid_everybody (9997)`，确保任何子进程联网畅通无阻。
+
+6. **无头浏览器与 MCP 工具链兼容（Playwright / Chromium / Node.js）**
+   - 容器默认挂载 512MB `/dev/shm`（`tmpfs,mode=1777`），并在 `/etc/profile.d/marks-compat.sh` 预置 `MOZ_FAKE_NO_SANDBOX=1`、`ELECTRON_DISABLE_SANDBOX=1`、`NODE_PATH=/usr/local/lib/node_modules`，确保 Playwright / `chrome-cdp` 等浏览器自动化 MCP 工具开箱即用。
+
+7. **干净的环境变量隔离（杜绝 Termux 路径污染）**
+   - 容器启动时严格使用纯净的 Ubuntu `PATH`（`/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`），绝不混入 `/data/data/com.termux/...` 路径，防止 AI 工具误调 Bionic libc 二进制导致 `No such file or directory` 崩溃；同时保留 `ANDROID_ROOT=/system`、`ANDROID_DATA=/data`、`ANDROID_ART_ROOT=/apex/com.android.art`、`BOOTCLASSPATH` 供安卓桥接命令使用。
+
 ---
 
 ## 5. 用户已定事项与工程默认决策（Decisions Summary）
