@@ -1,0 +1,161 @@
+package com.marks.terminal.service
+
+import android.content.Context
+import android.util.Log
+import com.marks.terminal.BuildConfig
+import java.io.File
+import java.io.IOException
+
+/**
+ * Extracts the bundled Ubuntu 26.04.1 LTS base archive into <filesDir>/rootfs
+ * and runs bootstrap-marks.sh via system root (Magisk su).
+ */
+object RootfsInstaller {
+    private const val TAG = "RootfsInstaller"
+    private const val ASSET_TAR_GZ = "ubuntu-base-26.04.1-base-arm64.tar.gz"
+    private const val ASSET_TAR = "ubuntu-base-26.04.1-base-arm64.tar"
+
+    fun findSuBinary(): String {
+        val candidates = listOf(
+            "/debug_ramdisk/su",
+            "/sbin/su",
+            "/system/bin/su",
+            "/system/xbin/su",
+            "/su/bin/su",
+        )
+        return candidates.firstOrNull { File(it).canExecute() } ?: "su"
+    }
+
+    fun isInstalled(filesDir: File): Boolean {
+        val rootfs = File(filesDir, "rootfs")
+        return File(rootfs, ".marks-provisioned").exists() &&
+            File(rootfs, "bin/bash").exists()
+    }
+
+    fun ensureInstalled(
+        context: Context,
+        onProgress: (String) -> Unit,
+    ) {
+        val filesDir = context.filesDir
+        val rootfs = File(filesDir, "rootfs")
+        val marker = File(rootfs, ".marks-provisioned")
+        val suBin = findSuBinary()
+
+        if (!isInstalled(filesDir)) {
+            onProgress("Preparing Ubuntu 26.04.1 LTS rootfs...")
+            val assetList = context.assets.list("")?.toSet() ?: emptySet()
+            val (assetName, isGzip) = when {
+                ASSET_TAR_GZ in assetList -> ASSET_TAR_GZ to true
+                ASSET_TAR in assetList -> ASSET_TAR to false
+                else -> throw IOException("Missing Ubuntu rootfs asset in APK")
+            }
+
+            val rootfsPath = rootfs.absolutePath
+            val tarFlag = if (isGzip) "-xzf" else "-xf"
+            val tarCmd = "mkdir -p '$rootfsPath' && /system/bin/tar --numeric-owner $tarFlag - -C '$rootfsPath'"
+
+            val proc = ProcessBuilder(suBin, "-c", tarCmd)
+                .redirectErrorStream(true)
+                .start()
+
+            val errOutput = StringBuilder()
+            val readerThread = Thread {
+                proc.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { line ->
+                        if (errOutput.length < 4096) errOutput.appendLine(line)
+                    }
+                }
+            }.apply { start() }
+
+            var totalBytes = 0L
+            context.assets.open(assetName).use { inp ->
+                proc.outputStream.use { out ->
+                    val buf = ByteArray(65536)
+                    var lastMb = -1L
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        totalBytes += n
+                        val mb = totalBytes / (1024 * 1024)
+                        if (mb != lastMb) {
+                            lastMb = mb
+                            onProgress("Extracting Ubuntu 26.04.1 LTS... $mb MB")
+                        }
+                    }
+                    out.flush()
+                }
+            }
+
+            val rc = proc.waitFor()
+            readerThread.join(2000)
+            if (rc != 0) {
+                throw IOException("tar extraction failed (rc=$rc): $errOutput")
+            }
+        }
+
+        val currentVersion = "${BuildConfig.VERSION_CODE}"
+        val installedVersion = if (marker.exists()) runCatching { marker.readText().trim() }.getOrNull() else null
+        if (installedVersion != currentVersion) {
+            onProgress("Configuring MarkS compatibility layer...")
+            runBootstrap(context, suBin, rootfs, currentVersion)
+        }
+    }
+
+    fun resetContainer(
+        context: Context,
+        onProgress: (String) -> Unit,
+    ) {
+        val suBin = findSuBinary()
+        val filesDir = context.filesDir
+        val rootfsPath = File(filesDir, "rootfs").absolutePath
+        val pidFile = File(filesDir, "run/rootd.pid").absolutePath
+        onProgress("Stopping marks-rootd and resetting container...")
+        runSuCommand(
+            suBin,
+            "if [ -f '$pidFile' ]; then kill -9 \$(cat '$pidFile') 2>/dev/null || true; fi; rm -rf '$rootfsPath' '${filesDir.absolutePath}/run'",
+        )
+        ensureInstalled(context, onProgress)
+    }
+
+    private fun runBootstrap(
+        context: Context,
+        suBin: String,
+        rootfs: File,
+        versionTag: String,
+    ) {
+        val filesDir = context.filesDir
+        val bootstrapFile = File(filesDir, "bootstrap-marks.sh")
+        val terminfoFile = File(filesDir, "xterm-ghostty.terminfo")
+
+        context.assets.open("bootstrap-marks.sh").use { inp ->
+            bootstrapFile.outputStream().use { out -> inp.copyTo(out) }
+        }
+        context.assets.open("xterm-ghostty.terminfo").use { inp ->
+            terminfoFile.outputStream().use { out -> inp.copyTo(out) }
+        }
+
+        val nativeDir = context.applicationInfo.nativeLibraryDir
+        val rootfsPath = rootfs.absolutePath
+        val cmd = buildString {
+            append("mkdir -p '$rootfsPath/usr/share/terminfo' && ")
+            append("cp -f '${terminfoFile.absolutePath}' '$rootfsPath/usr/share/terminfo/xterm-ghostty.terminfo' && ")
+            append("sh '${bootstrapFile.absolutePath}' '$rootfsPath' '$nativeDir' && ")
+            append("printf '%s\\n' '$versionTag' > '$rootfsPath/.marks-provisioned'")
+        }
+        val (rc, output) = runSuCommand(suBin, cmd)
+        if (rc != 0) {
+            Log.e(TAG, "bootstrap-marks.sh failed rc=$rc: $output")
+            throw IOException("bootstrap-marks.sh failed (rc=$rc): $output")
+        }
+    }
+
+    fun runSuCommand(suBin: String, command: String): Pair<Int, String> {
+        val proc = ProcessBuilder(suBin, "-c", command)
+            .redirectErrorStream(true)
+            .start()
+        val output = proc.inputStream.bufferedReader().readText()
+        val rc = proc.waitFor()
+        return rc to output
+    }
+}
