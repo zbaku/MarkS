@@ -28,9 +28,7 @@ object RootfsInstaller {
     }
 
     fun isInstalled(filesDir: File): Boolean {
-        val rootfs = File(filesDir, "rootfs")
-        return File(rootfs, ".marks-provisioned").exists() &&
-            File(rootfs, "bin/bash").exists()
+        return File(filesDir, ".marks-installed-version").exists()
     }
 
     fun ensureInstalled(
@@ -39,10 +37,16 @@ object RootfsInstaller {
     ) {
         val filesDir = context.filesDir
         val rootfs = File(filesDir, "rootfs")
-        val marker = File(rootfs, ".marks-provisioned")
+        val marker = File(filesDir, ".marks-installed-version")
         val suBin = findSuBinary()
+        val currentVersion = "${BuildConfig.VERSION_CODE}"
+        val installedVersion = if (marker.exists()) runCatching { marker.readText().trim() }.getOrNull() else null
 
-        if (!isInstalled(filesDir)) {
+        if (installedVersion == currentVersion && RootDaemonManager.ping(RootDaemonManager.socketPath(context))) {
+            return
+        }
+
+        if (!marker.exists()) {
             onProgress("正在请求 Root 权限（请在 Magisk 弹窗中点击允许）...")
             val (suRc, suOut) = runSuCommand(suBin, "id -u")
             if (suRc != 0 || !suOut.trim().endsWith("0")) {
@@ -58,8 +62,9 @@ object RootfsInstaller {
             }
 
             val rootfsPath = rootfs.absolutePath
+            val pidFile = File(filesDir, "run/rootd.pid").absolutePath
             val rootdBin = File(context.applicationInfo.nativeLibraryDir, "libmarks_rootd.so").absolutePath
-            val tarCmd = "rm -rf '$rootfsPath' && mkdir -p '$rootfsPath' && '$rootdBin' --extract-tar - '$rootfsPath'"
+            val tarCmd = "if [ -f '$pidFile' ]; then kill -9 \$(cat '$pidFile') 2>/dev/null || true; fi; rm -rf '$rootfsPath' '${filesDir.absolutePath}/run' && mkdir -p '$rootfsPath' && '$rootdBin' --extract-tar - '$rootfsPath'"
 
             val proc = ProcessBuilder(suBin, "-c", tarCmd)
                 .redirectErrorStream(true)
@@ -103,11 +108,10 @@ object RootfsInstaller {
             }
         }
 
-        val currentVersion = "${BuildConfig.VERSION_CODE}"
-        val installedVersion = if (marker.exists()) runCatching { marker.readText().trim() }.getOrNull() else null
         if (installedVersion != currentVersion) {
             onProgress("正在配置 MarkS 底层兼容层...")
             runBootstrap(context, suBin, rootfs, currentVersion)
+            marker.writeText(currentVersion)
         }
     }
 
@@ -119,6 +123,7 @@ object RootfsInstaller {
         val filesDir = context.filesDir
         val rootfsPath = File(filesDir, "rootfs").absolutePath
         val pidFile = File(filesDir, "run/rootd.pid").absolutePath
+        File(filesDir, ".marks-installed-version").delete()
         onProgress("正在停止 marks-rootd 并重置容器...")
         runSuCommand(
             suBin,

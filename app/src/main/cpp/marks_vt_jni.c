@@ -535,7 +535,6 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeCreate(
 
     GhosttyTerminalModeConfig modes[] = {
         { .mode = GHOSTTY_MODE_GRAPHEME_CLUSTER, .value = true },
-        { .mode = GHOSTTY_MODE_IN_BAND_SIZE_REPORTS, .value = true },
         { .mode = GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL, .value = true },
     };
     for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {

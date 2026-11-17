@@ -2,6 +2,7 @@ package com.marks.terminal.ui
 
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import kotlin.math.max
 
@@ -15,6 +16,7 @@ object BoxDrawingRenderer {
     const val ARM_LIGHT = 1
     const val ARM_HEAVY = 2
     const val ARM_DOUBLE = 3
+    private val arcPath = Path()
 
     /**
      * Packed arm weights for U+2500..U+257F:
@@ -167,34 +169,41 @@ object BoxDrawingRenderer {
             return
         }
 
-        // Rounded arcs ╭ ╮ ╯ ╰
+        // Rounded arcs ╭ ╮ ╯ ╰ rendered as a single continuous path for seamless joins
         if (cp in 0x256D..0x2570) {
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = light
             paint.strokeCap = Paint.Cap.BUTT
-            val r = max(2f, minOf(w, h) * 0.42f)
+            paint.strokeJoin = Paint.Join.ROUND
+            val r = max(2f, minOf(w, h) * 0.45f)
+            arcPath.reset()
             when (cp) {
-                0x256D -> { // ╭ right + down
-                    canvas.drawArc(RectF(cx, cy, cx + 2 * r, cy + 2 * r), 180f, 90f, false, paint)
-                    canvas.drawLine(cx + r, cy, x + w, cy, paint)
-                    canvas.drawLine(cx, cy + r, cx, y + h, paint)
+                0x256D -> { // ╭ right -> arc -> down
+                    arcPath.moveTo(x + w, cy)
+                    arcPath.lineTo(cx + r, cy)
+                    arcPath.arcTo(RectF(cx, cy, cx + 2 * r, cy + 2 * r), 270f, -90f, false)
+                    arcPath.lineTo(cx, y + h)
                 }
-                0x256E -> { // ╮ left + down
-                    canvas.drawArc(RectF(cx - 2 * r, cy, cx, cy + 2 * r), 270f, 90f, false, paint)
-                    canvas.drawLine(x, cy, cx - r, cy, paint)
-                    canvas.drawLine(cx, cy + r, cx, y + h, paint)
+                0x256E -> { // ╮ left -> arc -> down
+                    arcPath.moveTo(x, cy)
+                    arcPath.lineTo(cx - r, cy)
+                    arcPath.arcTo(RectF(cx - 2 * r, cy, cx, cy + 2 * r), 270f, 90f, false)
+                    arcPath.lineTo(cx, y + h)
                 }
-                0x256F -> { // ╯ left + up
-                    canvas.drawArc(RectF(cx - 2 * r, cy - 2 * r, cx, cy), 0f, 90f, false, paint)
-                    canvas.drawLine(x, cy, cx - r, cy, paint)
-                    canvas.drawLine(cx, y, cx, cy - r, paint)
+                0x256F -> { // ╯ left -> arc -> up
+                    arcPath.moveTo(x, cy)
+                    arcPath.lineTo(cx - r, cy)
+                    arcPath.arcTo(RectF(cx - 2 * r, cy - 2 * r, cx, cy), 90f, -90f, false)
+                    arcPath.lineTo(cx, y)
                 }
-                0x2570 -> { // ╰ right + up
-                    canvas.drawArc(RectF(cx, cy - 2 * r, cx + 2 * r, cy), 90f, 90f, false, paint)
-                    canvas.drawLine(cx + r, cy, x + w, cy, paint)
-                    canvas.drawLine(cx, y, cx, cy - r, paint)
+                0x2570 -> { // ╰ right -> arc -> up
+                    arcPath.moveTo(x + w, cy)
+                    arcPath.lineTo(cx + r, cy)
+                    arcPath.arcTo(RectF(cx, cy - 2 * r, cx + 2 * r, cy), 90f, 90f, false)
+                    arcPath.lineTo(cx, y)
                 }
             }
+            canvas.drawPath(arcPath, paint)
             return
         }
 
