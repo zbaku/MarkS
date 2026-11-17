@@ -547,9 +547,9 @@ class GhosttyTerminalView @JvmOverloads constructor(
         val url = TerminalUrlDetector.findFirstUrl(selected ?: extractRowText(anchorRow))
         actionMode = startActionMode(object : ActionMode.Callback2() {
             override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
-                menu.add(0, 1, 0, "Copy")
-                menu.add(0, 2, 1, "Paste")
-                if (url != null) menu.add(0, 3, 2, "Open URL")
+                menu.add(0, 1, 0, "复制")
+                menu.add(0, 2, 1, "粘贴")
+                if (url != null) menu.add(0, 3, 2, "打开链接")
                 return true
             }
 

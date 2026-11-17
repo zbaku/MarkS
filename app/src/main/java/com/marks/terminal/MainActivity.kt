@@ -93,7 +93,7 @@ private fun MarkSTerminalApp() {
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
 
-    var bootStatus by remember { mutableStateOf("Initializing MarkS...") }
+    var bootStatus by remember { mutableStateOf("正在初始化 MarkS...") }
     var bootError by remember { mutableStateOf<String?>(null) }
     var isReady by remember { mutableStateOf(false) }
 
@@ -151,11 +151,11 @@ private fun MarkSTerminalApp() {
             val label = buildString {
                 if (app.isNotBlank()) append(app) else if (pTitle.isNotBlank()) append(pTitle)
                 val stateTag = when (state) {
-                    GhosttyNative.PROGRAM_STATUS_WORKING -> if (progress >= 0) "working $progress%" else "working"
-                    GhosttyNative.PROGRAM_STATUS_DONE -> "done"
-                    GhosttyNative.PROGRAM_STATUS_BLOCKED -> "needs input"
-                    GhosttyNative.PROGRAM_STATUS_ERROR -> "error"
-                    GhosttyNative.PROGRAM_STATUS_IDLE -> "idle"
+                    GhosttyNative.PROGRAM_STATUS_WORKING -> if (progress >= 0) "运行中 $progress%" else "运行中"
+                    GhosttyNative.PROGRAM_STATUS_DONE -> "已完成"
+                    GhosttyNative.PROGRAM_STATUS_BLOCKED -> "等待输入"
+                    GhosttyNative.PROGRAM_STATUS_ERROR -> "错误"
+                    GhosttyNative.PROGRAM_STATUS_IDLE -> "空闲"
                     else -> ""
                 }
                 if (stateTag.isNotBlank()) {
@@ -225,9 +225,9 @@ private fun MarkSTerminalApp() {
                         }
                     }
 
-                    scope.launch(Dispatchers.Main) { bootStatus = "Starting marks-rootd daemon..." }
+                    scope.launch(Dispatchers.Main) { bootStatus = "正在启动 marks-rootd 守护进程..." }
                     check(RootDaemonManager.ensureDaemonRunning(context)) {
-                        "marks-rootd failed to respond on rootd.sock"
+                        "marks-rootd 未能在 rootd.sock 上正常响应"
                     }
 
                     val existing = RootDaemonManager.listSessions(sockPath).filter { it.alive }
@@ -249,7 +249,7 @@ private fun MarkSTerminalApp() {
                 TerminalForegroundService.updateStatus(
                     context,
                     sessionItems.size.coerceAtLeast(1),
-                    "Ubuntu 26.04.1 LTS active",
+                    "Ubuntu 26.04.1 LTS 运行中",
                 )
                 isReady = true
             } catch (t: Throwable) {
@@ -296,13 +296,13 @@ private fun MarkSTerminalApp() {
                     )
                 } else {
                     Text(
-                        text = "Setup failed: $bootError",
+                        text = "初始化失败：$bootError",
                         color = Color(0xFFF85149),
                         fontSize = 13.sp,
                         fontFamily = FontFamily.Monospace,
                     )
                     Button(onClick = { startOrReconnect(resetFirst = false) }) {
-                        Text("Retry")
+                        Text("重试")
                     }
                 }
             }
@@ -332,7 +332,7 @@ private fun MarkSTerminalApp() {
                             TerminalForegroundService.updateStatus(
                                 context,
                                 sessionItems.size.coerceAtLeast(1),
-                                "Ubuntu 26.04.1 LTS active",
+                                "Ubuntu 26.04.1 LTS 运行中",
                             )
                             drawerState.close()
                         }
@@ -363,7 +363,7 @@ private fun MarkSTerminalApp() {
                         TerminalForegroundService.updateStatus(
                             context,
                             sessionItems.size.coerceAtLeast(1),
-                            "Ubuntu 26.04.1 LTS active",
+                            "Ubuntu 26.04.1 LTS 运行中",
                         )
                     }
                 },

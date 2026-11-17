@@ -42,7 +42,13 @@ object RootfsInstaller {
         val suBin = findSuBinary()
 
         if (!isInstalled(filesDir)) {
-            onProgress("Preparing Ubuntu 26.04.1 LTS rootfs...")
+            onProgress("正在请求 Root 权限（请在 Magisk 弹窗中点击允许）...")
+            val (suRc, suOut) = runSuCommand(suBin, "id -u")
+            if (suRc != 0 || !suOut.trim().endsWith("0")) {
+                throw IOException("未获得 Magisk Root 授权，请在 Magisk 中允许 MarkS 后点重试")
+            }
+
+            onProgress("正在准备 Ubuntu 26.04.1 LTS 根文件系统...")
             val assetList = context.assets.list("")?.toSet() ?: emptySet()
             val (assetName, isGzip) = when {
                 ASSET_TAR_GZ in assetList -> ASSET_TAR_GZ to true
@@ -80,7 +86,7 @@ object RootfsInstaller {
                         val mb = totalBytes / (1024 * 1024)
                         if (mb != lastMb) {
                             lastMb = mb
-                            onProgress("Extracting Ubuntu 26.04.1 LTS... $mb MB")
+                            onProgress("正在解压 Ubuntu 26.04.1 LTS... $mb MB")
                         }
                     }
                     out.flush()
@@ -97,7 +103,7 @@ object RootfsInstaller {
         val currentVersion = "${BuildConfig.VERSION_CODE}"
         val installedVersion = if (marker.exists()) runCatching { marker.readText().trim() }.getOrNull() else null
         if (installedVersion != currentVersion) {
-            onProgress("Configuring MarkS compatibility layer...")
+            onProgress("正在配置 MarkS 底层兼容层...")
             runBootstrap(context, suBin, rootfs, currentVersion)
         }
     }
@@ -110,7 +116,7 @@ object RootfsInstaller {
         val filesDir = context.filesDir
         val rootfsPath = File(filesDir, "rootfs").absolutePath
         val pidFile = File(filesDir, "run/rootd.pid").absolutePath
-        onProgress("Stopping marks-rootd and resetting container...")
+        onProgress("正在停止 marks-rootd 并重置容器...")
         runSuCommand(
             suBin,
             "if [ -f '$pidFile' ]; then kill -9 \$(cat '$pidFile') 2>/dev/null || true; fi; rm -rf '$rootfsPath' '${filesDir.absolutePath}/run'",

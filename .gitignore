@@ -1,5 +1,6 @@
 .superpowers/
 .gradle/
+.kotlin/
 .cxx/
 .idea/
 *.iml

@@ -86,13 +86,13 @@ fun SessionDrawerContent(
             ) {
                 Column {
                     Text(
-                        text = "MarkS Terminal",
+                        text = "MarkS 终端",
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFFE6EDF3),
                     )
                     Text(
-                        text = "Ubuntu 26.04.1 LTS · ARM64",
+                        text = "Ubuntu 26.04.1 LTS · 会话（左滑打开）",
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = Color(0xFF8B949E),
@@ -104,7 +104,7 @@ fun SessionDrawerContent(
                     shape = RoundedCornerShape(8.dp),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 ) {
-                    Text("+ New", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                    Text("＋ 新会话", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
                 }
             }
 
@@ -154,10 +154,11 @@ fun SessionDrawerContent(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (item.programLabel.isNotBlank()) {
+                            val statusDesc = if (!item.alive) "已退出" else item.programLabel
+                            if (statusDesc.isNotBlank()) {
                                 Spacer(Modifier.height(3.dp))
                                 Text(
-                                    text = item.programLabel,
+                                    text = statusDesc,
                                     fontSize = 10.5.sp,
                                     fontFamily = FontFamily.Monospace,
                                     color = statusColor(item.programState, item.alive),
@@ -195,7 +196,7 @@ fun SessionDrawerContent(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Font ${"%.1f".format(fontSizeSp)}sp", fontSize = 12.sp, color = Color(0xFF8B949E))
+                Text("字号 ${"%.1f".format(fontSizeSp)}sp", fontSize = 12.sp, color = Color(0xFF8B949E))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
                         onClick = { onAdjustFontSize(-1f) },
@@ -214,7 +215,7 @@ fun SessionDrawerContent(
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFF85149)),
             ) {
-                Text("Reset Ubuntu Container", fontSize = 12.sp)
+                Text("重置 Ubuntu 容器", fontSize = 12.sp)
             }
         }
     }
@@ -222,23 +223,23 @@ fun SessionDrawerContent(
     renameTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
-            title = { Text("Rename Session #${target.id}") },
+            title = { Text("重命名会话 #${target.id}") },
             text = {
                 OutlinedTextField(
                     value = renameText,
                     onValueChange = { renameText = it },
                     singleLine = true,
-                    label = { Text("Title") },
+                    label = { Text("会话标题") },
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     onRenameSession(target.id, renameText.ifBlank { target.title })
                     renameTarget = null
-                }) { Text("Save") }
+                }) { Text("保存") }
             },
             dismissButton = {
-                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+                TextButton(onClick = { renameTarget = null }) { Text("取消") }
             },
         )
     }
@@ -246,18 +247,18 @@ fun SessionDrawerContent(
     if (showResetConfirm) {
         AlertDialog(
             onDismissRequest = { showResetConfirm = false },
-            title = { Text("Reset Ubuntu Container?") },
+            title = { Text("确认重置 Ubuntu 容器？") },
             text = {
-                Text("This stops marks-rootd and reinstalls Ubuntu 26.04.1 LTS from the APK asset. Files in /sdcard are untouched.")
+                Text("将停止后台守护进程并从内置镜像重新解压 Ubuntu 26.04.1 LTS（/sdcard 文件不受影响）。")
             },
             confirmButton = {
                 TextButton(onClick = {
                     showResetConfirm = false
                     onResetContainer()
-                }) { Text("Reset", color = Color(0xFFF85149)) }
+                }) { Text("重置", color = Color(0xFFF85149)) }
             },
             dismissButton = {
-                TextButton(onClick = { showResetConfirm = false }) { Text("Cancel") }
+                TextButton(onClick = { showResetConfirm = false }) { Text("取消") }
             },
         )
     }

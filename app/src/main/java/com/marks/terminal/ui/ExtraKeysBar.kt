@@ -73,7 +73,7 @@ private val page1Row2 = listOf(
 
 private val page2Row1 = listOf(
     ExtraKeySpec("☰", ExtraKeyAction.OpenDrawer),
-    ExtraKeySpec("Paste", ExtraKeyAction.Paste),
+    ExtraKeySpec("粘贴", ExtraKeyAction.Paste),
     ExtraKeySpec("|", ExtraKeyAction.Text("|")),
     ExtraKeySpec("~", ExtraKeyAction.Text("~")),
     ExtraKeySpec(":", ExtraKeyAction.Text(":")),

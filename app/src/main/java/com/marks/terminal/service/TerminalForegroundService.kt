@@ -51,7 +51,7 @@ class TerminalForegroundService : Service() {
             }
             else -> {
                 val count = intent?.getIntExtra(EXTRA_SESSION_COUNT, 1) ?: 1
-                val status = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "Ubuntu 26.04.1 LTS active"
+                val status = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "Ubuntu 26.04.1 LTS 运行中"
                 val notif = buildOngoingNotification(count, status)
                 if (Build.VERSION.SDK_INT >= 34) {
                     startForeground(
@@ -95,12 +95,12 @@ class TerminalForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ONGOING)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
-            .setContentTitle("MarkS Terminal ($sessionCount session${if (sessionCount == 1) "" else "s"})")
+            .setContentTitle("MarkS 终端（${sessionCount} 个会话运行中）")
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pi)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Service", stopPi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止服务", stopPi)
             .build()
     }
 
@@ -120,10 +120,10 @@ class TerminalForegroundService : Service() {
                 nm.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL_ONGOING,
-                        "MarkS Background Terminal",
+                        "MarkS 后台终端",
                         NotificationManager.IMPORTANCE_LOW,
                     ).apply {
-                        description = "Keeps Ubuntu terminal sessions alive in background"
+                        description = "保持 Ubuntu 终端会话在后台持续运行"
                     },
                 )
             }
@@ -131,10 +131,10 @@ class TerminalForegroundService : Service() {
                 nm.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL_ALERTS,
-                        "MarkS AI & Terminal Alerts",
+                        "MarkS AI 与终端通知",
                         NotificationManager.IMPORTANCE_HIGH,
                     ).apply {
-                        description = "OSC 9 / 777 / 7501 notifications from CLI and AI tools"
+                        description = "来自 CLI 与 AI 工具的 OSC 9 / 777 / 7501 通知"
                     },
                 )
             }
