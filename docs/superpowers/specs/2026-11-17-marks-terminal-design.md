@@ -176,6 +176,54 @@
 6. **内置 `xterm-ghostty` 与 `tmux-256color` 完整 Terminfo 库**
    - 首启在 Ubuntu `/usr/share/terminfo/` 中预置完整的 `xterm-ghostty`、`xterm-256color` 与 `tmux-256color` 条目，确保 `ncurses`、`notcurses`、`neovim`、`htop`、`btop`、`yazi`、`lazygit` 等所有 TUI 工具能准确识别全部终端能力。
 
+### 4.7 深度审查补漏项（容器不死架构、Android 16 防冻结、Ubuntu Base 缺失项与 AI 调试套件）
+
+经对抗式审查，补充以下 10 项在实机落地中极易踩坑的关键设计：
+
+1. **PTY 与会话状态由 `marks-rootd` 托管（App 强退/重装/升级不断连）**
+   - **遗漏风险**：若 PTY Master 文件描述符仅保存在安卓 App UI 进程中，一旦 UI 进程被系统回收或覆盖安装更新，PTY 关闭会触发 `SIGHUP` 直接杀死正在运行的 Claude Code / Codex。
+   - **补全方案**：所有会话的 PTY Master FD 及最近 256KB 原始终端流环形缓冲（配合 `libghostty-vt` 快照/续传）均由常驻于 `init (PID 1)` 下的 **`marks-rootd` 守护进程**持有。App UI 进程通过 `/data/data/com.marks.terminal/files/run/rootd.sock` 订阅和写入会话流；哪怕 App 界面被划掉、崩溃或编译新版本覆盖安装，重新打开 App 后自动枚举存活会话并瞬间恢复画面，任务 0 中断。
+
+2. **单容器命名空间持有者 + 多会话 `setns()` 秒级切入**
+   - **遗漏风险**：新建第 2、第 3 个终端会话时若重复执行 `unshare(CLONE_NEWNS)` 和挂载，会导致挂载表膨胀且不同 Tab 之间看不到彼此在容器内的实时挂载。
+   - **补全方案**：`marks-rootd` 维护唯一的容器命名空间持有进程（打开 `/proc/<holder_pid>/ns/mnt`），所有新建会话及后台命令统一通过 `setns(mnt_ns_fd, CLONE_NEWNS)` + `chroot(rootfs)` 进入**同一个已挂载的 Ubuntu 容器实例**，耗时小于 1ms。
+
+3. **免疫 Android 14/15/16 幻影进程杀手（Phantom Process Killer）与 Cgroup 冻结**
+   - **遗漏风险**：Android 14+ 会统计普通 App 子进程数量（超 32 个或后台高负载即强杀，Gradle/Cargo/Node 编译极易触发），且 App 切后台后会被 `cgroup v2` Freezer 冻结。
+   - **补全方案**：`marks-rootd` 由 `su` 启动后立即执行双 `fork()` + `setsid()` 脱离 App 进程树（父进程变为 `init` PID 1），并将自身迁移至系统根 cgroup（`/sys/fs/cgroup/cgroup.procs`）、设置 `oom_score_adj = -900`。所有 Ubuntu 子进程均归属 `uid=0` 根 cgroup，完全不受安卓应用层冻结器与幻影进程限制。
+
+4. **内核级 `setgroups()` 注入安卓权限组（而非仅改 `/etc/group`）**
+   - **遗漏风险**：安卓内核通过进程 `cred->group_info` 校验网络与存储权限，仅修改 `/etc/group` 文件不会自动生效。
+   - **补全方案**：`marks-rootd` 在 `fork` 会话子进程时，必须在 C 层显式调用 `setgroups()` 注入 `[0, 1007(aid_log), 1015(aid_sdcard_rw), 1023(aid_media_rw), 1028(aid_sdcard_r), 3001(aid_net_bt_admin), 3002(aid_net_bt), 3003(aid_inet), 3004(aid_net_raw), 9997(aid_everybody)]`。
+
+5. **Ubuntu Base 精简包首启必补的 4 项系统底层文件**
+   - 官方 `ubuntu-base-26.04.1` 仅含最基础文件，首启必须自动补齐：
+     - ① **`/dev/fd` 与标准流软链**：在容器 `/dev` 创建 `/dev/fd -> /proc/self/fd`、`/dev/stdin -> /proc/self/fd/0`、`/dev/stdout -> /proc/self/fd/1`、`/dev/stderr -> /proc/self/fd/2`（否则 Bash 进程替换 `<(cmd)` 与 Node/Claude 读取 `/dev/stdin` 会直接报错）；
+     - ② **`/run` 与 `/run/lock` 内存挂载**：将 `/run` 挂载为 `tmpfs (size=64M,mode=0755)` 并自动创建 `/run/lock`、`/run/user/0`、`/run/tmux`、`/run/marks`，防止断电重启后残留死锁文件；
+     - ③ **`/etc/hosts` 与 `/etc/hostname`**：写入 `127.0.0.1 localhost ubuntu` 与 `::1 localhost ip6-localhost ip6-loopback`，防止 Codex / Claude 本地 OAuth 回调与 MCP 服务解析 `localhost` 失败；
+     - ④ **`/usr/local/bin/sudo` 免装透传垫片**：`ubuntu-base` 默认未装 `sudo` 包，许多 AI 脚本硬编码调用 `sudo`。预置智能垫片：若已安装 `/usr/bin/sudo` 则转发，若未安装且当前为 `root` 则自动剥离 `sudo` 参数直接执行目标命令，保证零报错。
+
+6. **容器内 `xdg-open` 与命令行剪贴板工具全打通（OAuth 登录与 CLI 复制命脉）**
+   - **网页唤起**：预置 `/usr/local/bin/xdg-open`（并软链 `open`、`sensible-browser`、`termux-open-url`），当 Claude Code / Codex / `gh` 触发浏览器登录或打开本地预览地址时，自动调用安卓 `am start -a android.intent.action.VIEW -d "<URL>"` 弹出手机浏览器；
+   - **CLI 剪贴板**：预置 `/usr/local/bin/marks-clip`（并软链 `pbcopy`、`pbpaste`、`xclip`、`xsel`、`wl-copy`、`wl-paste`、`termux-clipboard-get`、`termux-clipboard-set`），通过 `rootd.sock` 与 App 剪贴板实时双向读写。
+
+7. **AI 全自动安卓开发与真机调试高阶命令套件**
+   - 除基础 `am`/`pm`/`cmd`/`input`/`screencap`/`logcat` 外，在 `/usr/local/bin/` 额外预置专为 AI 编程代理设计的组合工具：
+     - `apk-install <apk> [--launch]`：流式静默安装 APK + 自动执行 `cmd package compile -m speed-profile` 性能优化 + 可选直接启动主界面；
+     - `app-crash [包名]`：一键提取 `dumpsys dropbox --print data_app_crash`、`SYSTEM_TOMBSTONE` 与 `logcat -b crash` 最新崩溃堆栈；
+     - `ui-dump`：一键调用 `uiautomator` 将当前手机屏幕的控件树（含坐标、文本、resource-id）直接输出到标准输出，供 AI 精准分析界面布局；
+     - `top-activity`：一键输出当前前台应用包名、Activity 与窗口焦点状态。
+
+8. **中文输入法退格（`deleteSurroundingText`）哨兵缓冲机制**
+   - **遗漏风险**：搜狗、百度、Gboard 等安卓中文输入法在未组词状态下按退格键时，往往不发 `KEYCODE_DEL`，而是调用 `InputConnection.deleteSurroundingText(1, 0)`；若缓冲区为空，退格键会完全失效。
+   - **补全方案**：自定义 `GhosttyInputConnection` 拦截 `deleteSurroundingText(before, after)` 与 `sendKeyEvent`，无论输入法走哪条路径，均稳定编码为 `GHOSTTY_KEY_BACKSPACE` (`\x7f`) 发送给 PTY。
+
+9. **Android 16 侧滑返回手势防冲突与快捷抽屉按钮**
+   - 在屏幕左侧上半区域设置 `View.setSystemGestureExclusionRects()`，让左滑稳定拉出 MarkS 会话抽屉而不误触系统返回；同时在底部两行快捷键栏提供显著的会话切换入口（长按或点击角标可一键打开会话抽屉），单手操作无死角。
+
+10. **终端内网址识别与一键打开**
+    - 长按选字或点按终端内的 `http://` / `https://` 链接（含 OSC 8 超链接）时，悬浮菜单提供「在浏览器打开」，方便一键预览本地起好的网页服务。
+
 ---
 
 ## 5. 用户已定事项与工程默认决策（Decisions Summary）
