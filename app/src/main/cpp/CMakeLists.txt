@@ -32,3 +32,13 @@ set_target_properties(marks_asu PROPERTIES
     PREFIX "lib"
     SUFFIX ".so"
 )
+
+# 4. libghostty-vt 1.0.1 JNI bridge & synchronous query engine
+add_library(ghostty_vt SHARED IMPORTED)
+set_target_properties(ghostty_vt PROPERTIES
+    IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libghostty-vt.so"
+)
+
+add_library(marks_vt SHARED marks_vt_jni.c)
+target_compile_options(marks_vt PRIVATE -D_GNU_SOURCE -Wall -Wextra)
+target_link_libraries(marks_vt PRIVATE ghostty_vt log)

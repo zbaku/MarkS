@@ -545,6 +545,8 @@ static void handle_host_exec_worker(int sock_fd) {
             dup2(slave, STDERR_FILENO);
             if (slave > 2) close(slave);
             apply_android_groups();
+            unsetenv("LD_PRELOAD");
+            unsetenv("LD_LIBRARY_PATH");
             setenv("PATH", "/system/bin:/system/xbin:/sbin:/vendor/bin", 1);
             execvp(argv[0], argv);
             _exit(127);
@@ -616,6 +618,8 @@ static void handle_host_exec_worker(int sock_fd) {
             dup2(err_p[1], STDERR_FILENO);
             close(in_p[0]); close(out_p[1]); close(err_p[1]);
             apply_android_groups();
+            unsetenv("LD_PRELOAD");
+            unsetenv("LD_LIBRARY_PATH");
             setenv("PATH", "/system/bin:/system/xbin:/sbin:/vendor/bin", 1);
             execvp(argv[0], argv);
             _exit(127);
