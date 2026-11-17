@@ -144,6 +144,38 @@
 7. **干净的环境变量隔离（杜绝 Termux 路径污染）**
    - 容器启动时严格使用纯净的 Ubuntu `PATH`（`/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`），绝不混入 `/data/data/com.termux/...` 路径，防止 AI 工具误调 Bionic libc 二进制导致 `No such file or directory` 崩溃；同时保留 `ANDROID_ROOT=/system`、`ANDROID_DATA=/data`、`ANDROID_ART_ROOT=/apex/com.android.art`、`BOOTCLASSPATH` 供安卓桥接命令使用。
 
+### 4.6 TUI 框架（Ink / Ratatui / Bubbletea / Neovim）与 `tmux` 深度兼容设计
+
+针对手机端跑 TUI 界面与 `tmux` 复用器常见的「按键吞字、输入法弹起时排版错乱、边框断裂、嵌套闪烁、剪贴板失灵」问题，做专门的底层适配：
+
+1. **出厂预置满血版 `/etc/tmux.conf`（解决 `tmux` 嵌套 AI TUI 的 7 大毛病）**
+   - 本机实测当前环境无任何 `tmux.conf`，裸跑 `tmux` 会导致 `Esc` 延迟 500ms、拦截 `Shift+Enter` 与同步输出、吞掉剪贴板和通知。MarkS 首启自动写入 `/etc/tmux.conf`：
+     - `set -sg escape-time 0`：消除 500ms `Esc` 延迟，防止 `tmux` 内部跑 Codex/Claude 时光标查询（`CSI 6 n`）与按键响应超时；
+     - `set -s extended-keys on` 与 `set -as terminal-features ",*:extkeys,*:sync,*:RGB,*:clipboard,*:osc7,*:hyperlinks,*:usstyle"`：完整透传同步输出（Mode 2026）、Kitty/CSI-u 扩展修饰键（使 `Shift+Enter` 在 `tmux` 内的 Claude Code/Codex 中正常换行）、24 位真彩色与波浪下划线；
+     - `set -g allow-passthrough on` 与 `set -g set-clipboard on`：允许 `tmux` 内部程序的 OSC 52/5522（复制进手机剪贴板）、OSC 9/777/7501（AI 完成通知与状态）直通到 MarkS 终端层；
+     - `set -g mouse on` 与 `set -g focus-events on`：支持手指点击切换 `tmux` 分屏窗格、拖动分割线、单指滑动直接滚屏回看历史，并向内部 TUI 转发焦点事件（Mode 1004）；
+     - 固定 `TMUX_TMPDIR=/run/tmux`（位于 `tmpfs`），确保 `tmux` 服务端 Socket 高速稳定。
+
+2. **软键盘升降防抖（消灭 Ink.js / TUI 尺寸风暴错乱）**
+   - **病根**：手机软键盘弹出/收起动画期间，视图高度在 200ms 内连续变化十几次。若每一帧都向 PTY 发送 `TIOCSWINSZ`（`SIGWINCH`），Claude Code（Ink.js 主屏模式）会瞬间并发重绘十几次，导致旧行擦除错位、历史记录乱跳。
+   - **根治方案**：利用 `WindowInsetsAnimationCompat` 监听输入法动画生命周期，在动画进行中保持终端网格行列数不变，**仅在键盘动画落定后（或 80ms 防抖窗口结束后）原子执行一次** `ghostty_terminal_resize()` 与 `ioctl(pty_fd, TIOCSWINSZ)`；同时开启 DEC Mode 2048（`GHOSTTY_MODE_IN_BAND_SIZE_REPORTS`）带内尺寸报告支持。
+
+3. **像素级自绘 Box-Drawing 边框、块元素与盲文旋转圈（Braille Spinners）**
+   - **病根**：AI TUI 的对话框边框（`╭─╮│╰╯`，`U+2500..U+257F`）、进度条块（`█▓▒░`，`U+2580..U+259F`）、`tmux` 分割线以及 AI 思考动画盲文点阵（`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`，`U+2800..U+28FF`）如果依赖系统回退字体绘制，会出现 1px 断缝、行高不齐或变成双倍宽导致整行折行错位。
+   - **根治方案**：在原生渲染器中对 `U+2500..U+259F`（制表符与块元素）采用基于网格像素坐标的几何直绘（Canvas 线段/矩形精确贴合单元格边界），实现任何字号下 **TUI 边框与 `tmux` 分割线 100% 零断缝闭合**；同时将 `U+2800..U+28FF`（盲文加载圈）严格锁定为单格宽（1 cell）。
+
+4. **备用屏（Alternate Screen）与触屏手势智能分流**
+   - 通过 `ghostty_terminal_get(terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen)` 实时感知主屏（Primary）与备用屏（Alternate，Mode 1049）：
+     - 在主屏且未开鼠标捕获时：单指上下滑动直接丝滑滚动 `libghostty-vt` 历史缓冲区；
+     - 在备用屏（如 `less`、`git diff`、`vim`、TUI 菜单）且未开鼠标捕获时：开启 `GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL`（Mode 1007），单指上下滑动按行高比例自动转为方向键 `↑`/`↓` 发送给程序，手指一划就能翻看 `git diff` 和 TUI 列表；
+     - 开启鼠标捕获时（如 `tmux`、Codex、Claude Code、btop、lazygit）：单指滑动通过 `ghostty_mouse_encoder_encode` 编码为 SGR 鼠标滚轮事件（Button 64/65），单指点按编码为左键点击。
+
+5. **括号粘贴（Bracketed Paste Mode 2004）与多行代码安全粘贴**
+   - 手机剪贴板粘贴多行提示词或代码进 TUI / `tmux` 时，统一走 `ghostty_terminal_paste`（`GHOSTTY_PASTE_SOURCE_CLIPBOARD`），自动根据当前终端状态包裹 `\x1b[200~ ... \x1b[201~`（或触发 Kitty Mode 5522 粘贴事件），防止多行文本中的换行符被 Claude Code / Codex 当成回车提前发送。
+
+6. **内置 `xterm-ghostty` 与 `tmux-256color` 完整 Terminfo 库**
+   - 首启在 Ubuntu `/usr/share/terminfo/` 中预置完整的 `xterm-ghostty`、`xterm-256color` 与 `tmux-256color` 条目，确保 `ncurses`、`notcurses`、`neovim`、`htop`、`btop`、`yazi`、`lazygit` 等所有 TUI 工具能准确识别全部终端能力。
+
 ---
 
 ## 5. 用户已定事项与工程默认决策（Decisions Summary）
