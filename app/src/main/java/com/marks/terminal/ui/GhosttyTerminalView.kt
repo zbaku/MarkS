@@ -908,12 +908,12 @@ class GhosttyTerminalView @JvmOverloads constructor(
             }
         }
 
-        // 4. Inline IME composing text at cursor (single-color defBg + thin bottom accent underline)
-        if (composingText.isNotEmpty() && cx >= 0 && cy >= 0) {
+        // 4. Inline IME composing text at cursor (only when hardware cursor is visible)
+        if (snap.cursorVisible && composingText.isNotEmpty() && cx in 0 until snapCols && cy in 0 until snapRows) {
             val textW = composingTextPaint.measureText(composingText)
             val bx = (cx * cw).coerceIn(0f, max(0f, width - textW))
             val by = cy * ch
-            bgPaint.color = defBg
+            bgPaint.color = resolveCellBg(snap, cy, cx, snap.cellFlags(cy, cx))
             canvas.drawRect(bx, by, bx + textW, by + ch, bgPaint)
             composingTextPaint.color = snap.defaultFgArgb
             canvas.drawText(composingText, bx, by + baselineOffset, composingTextPaint)
