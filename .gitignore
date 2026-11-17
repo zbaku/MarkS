@@ -1,1 +1,9 @@
 .superpowers/
+.gradle/
+.cxx/
+.idea/
+*.iml
+local.properties
+build/
+app/build/
+*.apk
