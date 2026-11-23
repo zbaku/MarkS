@@ -122,4 +122,64 @@ class GhosttyProtocolTest {
         assertEquals(GhosttyNative.KEY_ARROW_UP, GhosttyKeyMapper.mapAndroidKeyCode(KeyEvent.KEYCODE_DPAD_UP))
         assertEquals(GhosttyNative.KEY_F12, GhosttyKeyMapper.mapAndroidKeyCode(KeyEvent.KEYCODE_F12))
     }
+
+    @Test
+    fun attachHeader_parsesReplayBytesSeqAndTruncation() {
+        val clean = AttachHeader.parse("OK 4096 102400 0")
+        assertEquals(4096L, clean?.replayBytes)
+        assertEquals(102400L, clean?.currentByteSeq)
+        assertEquals(false, clean?.historyTruncated)
+
+        val trunc = AttachHeader.parse("OK 2097152 5000000 1")
+        assertEquals(2097152L, trunc?.replayBytes)
+        assertEquals(5000000L, trunc?.currentByteSeq)
+        assertEquals(true, trunc?.historyTruncated)
+
+        assertEquals(null, AttachHeader.parse("ERR attach"))
+    }
+
+    @Test
+    fun packClipboardMime_encodesBigEndianMimeLengthAndBinaryPayload() {
+        val payload = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        val packed = GhosttyNative.packClipboardMime("image/png", payload)
+        assertEquals(2 + 9 + 4, packed.size)
+        val mimeLen = ((packed[0].toInt() and 0xFF) shl 8) or (packed[1].toInt() and 0xFF)
+        assertEquals(9, mimeLen)
+        assertEquals("image/png", String(packed, 2, mimeLen, StandardCharsets.UTF_8))
+        assertEquals(0x89.toByte(), packed[2 + mimeLen])
+        assertEquals(0x47.toByte(), packed[2 + mimeLen + 3])
+    }
+
+    @Test
+    fun terminalSnapshot_isScrolledOffBottomRespectsAltScreenAndOffset() {
+        val buf = TerminalSnapshot.allocateDirect(4, 2)
+        buf.putInt(0, 4)
+        buf.putInt(4, 2)
+        buf.putInt(28, 0) // primary screen
+        buf.putInt(36, 100) // scrollTotal
+        buf.putInt(40, 80) // scrollOffset
+        buf.putInt(44, 2) // scrollLen
+        val snap = TerminalSnapshot(buf)
+        assertTrue(snap.isScrolledOffBottom)
+
+        buf.putInt(40, 98) // at bottom (98 + 2 == 100)
+        assertFalse(snap.isScrolledOffBottom)
+
+        buf.putInt(40, 50)
+        buf.putInt(28, 1 shl 12) // alt screen
+        assertFalse(snap.isScrolledOffBottom)
+    }
+
+    @Test
+    fun vtMemoryUsage_sumsResidentCategories() {
+        val usage = VtMemoryUsage(
+            compressionSupported = true,
+            primaryPages = 42L,
+            primaryResidentBytes = 1024L,
+            primaryCompressedBytes = 256L,
+            alternateResidentBytes = 512L,
+            imageBytes = 128L,
+        )
+        assertEquals(1664L, usage.totalResidentBytes)
+    }
 }

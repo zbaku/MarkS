@@ -1,6 +1,4 @@
-// asu: Android Host Root bridge client for MarkS Terminal.
-// Connects to /run/marks/host-exec.sock (or $MARKS_HOST_EXEC_SOCK) and runs
-// interactive shells or commands in the host Android root namespace (u:r:magisk:s0).
+// asu: Android Host Root bridge client for MarkS Terminal (v2 protocol).
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -8,6 +6,7 @@
 #include "marks_proto.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -22,12 +21,17 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_got_winch = 0;
+static volatile sig_atomic_t g_pending_sig = 0;
 static struct termios g_orig_termios;
 static bool g_raw_mode = false;
 
 static void on_sigwinch(int sig) {
     (void)sig;
     g_got_winch = 1;
+}
+
+static void on_forward_sig(int sig) {
+    g_pending_sig = sig;
 }
 
 static void restore_tty(void) {
@@ -40,7 +44,6 @@ static void restore_tty(void) {
 static int connect_host_exec(const char *sock_path) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -50,7 +53,6 @@ static int connect_host_exec(const char *sock_path) {
         return -1;
     }
     strcpy(addr.sun_path, sock_path);
-
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         int saved = errno;
         close(fd);
@@ -60,12 +62,12 @@ static int connect_host_exec(const char *sock_path) {
     return fd;
 }
 
-static int send_exec_request(int sock_fd, bool use_pty, uint16_t cols, uint16_t rows,
-                             int argc, char **argv) {
-    size_t total = (use_pty ? 4 : 0) + 4;
-    for (int i = 0; i < argc; i++) {
-        total += strlen(argv[i]) + 1;
-    }
+static int send_exec_v2(int sock_fd, bool use_pty, uint16_t cols, uint16_t rows,
+                        const char *cwd, int argc, char **argv) {
+    size_t cwd_len = cwd ? strlen(cwd) : 0;
+    if (cwd_len > 65535u) cwd_len = 0;
+    size_t total = (use_pty ? 4u : 0u) + 2u + cwd_len + 4u;
+    for (int i = 0; i < argc; i++) total += strlen(argv[i]) + 1u;
     if (total > MARKS_MAX_FRAME_PAYLOAD) {
         errno = E2BIG;
         return -1;
@@ -73,24 +75,28 @@ static int send_exec_request(int sock_fd, bool use_pty, uint16_t cols, uint16_t 
 
     uint8_t *buf = malloc(total);
     if (!buf) return -1;
-
     size_t off = 0;
     if (use_pty) {
-        uint16_t nc = htons(cols);
-        uint16_t nr = htons(rows);
+        uint16_t nc = htons(cols), nr = htons(rows);
         memcpy(buf + off, &nc, 2); off += 2;
         memcpy(buf + off, &nr, 2); off += 2;
+    }
+    uint16_t ncwd = htons((uint16_t)cwd_len);
+    memcpy(buf + off, &ncwd, 2); off += 2;
+    if (cwd_len > 0) {
+        memcpy(buf + off, cwd, cwd_len);
+        off += cwd_len;
     }
     uint32_t nargc = htonl((uint32_t)argc);
     memcpy(buf + off, &nargc, 4); off += 4;
     for (int i = 0; i < argc; i++) {
-        size_t slen = strlen(argv[i]) + 1;
+        size_t slen = strlen(argv[i]) + 1u;
         memcpy(buf + off, argv[i], slen);
         off += slen;
     }
 
-    int rc = marks_send_frame(sock_fd, use_pty ? MARKS_FRAME_EXEC_PTY : MARKS_FRAME_EXEC_PIPE,
-                              buf, (uint32_t)off);
+    uint8_t ftype = use_pty ? MARKS_FRAME_EXEC_PTY_V2 : MARKS_FRAME_EXEC_PIPE_V2;
+    int rc = marks_send_frame(sock_fd, ftype, buf, (uint32_t)off);
     free(buf);
     return rc;
 }
@@ -98,11 +104,14 @@ static int send_exec_request(int sock_fd, bool use_pty, uint16_t cols, uint16_t 
 static void send_winch(int sock_fd) {
     struct winsize ws;
     if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
-        uint16_t payload[2];
-        payload[0] = htons(ws.ws_col);
-        payload[1] = htons(ws.ws_row);
+        uint16_t payload[2] = { htons(ws.ws_col), htons(ws.ws_row) };
         marks_send_frame(sock_fd, MARKS_FRAME_WINCH, payload, sizeof(payload));
     }
+}
+
+static void send_signal_frame(int sock_fd, int sig) {
+    int32_t net_sig = (int32_t)htonl((uint32_t)sig);
+    marks_send_frame(sock_fd, MARKS_FRAME_SIGNAL, &net_sig, sizeof(net_sig));
 }
 
 int main(int argc, char **argv) {
@@ -112,10 +121,19 @@ int main(int argc, char **argv) {
     if (!sock_path || !*sock_path) sock_path = MARKS_HOST_EXEC_SOCK_CONTAINER;
 
     bool force_tty = false;
+    bool direct_exec = false;
     int arg_idx = 1;
-    if (arg_idx < argc && strcmp(argv[arg_idx], "-t") == 0) {
-        force_tty = true;
-        arg_idx++;
+    while (arg_idx < argc) {
+        if (strcmp(argv[arg_idx], "-t") == 0) {
+            force_tty = true;
+            arg_idx++;
+        } else if (strcmp(argv[arg_idx], "--") == 0) {
+            direct_exec = true;
+            arg_idx++;
+            break;
+        } else {
+            break;
+        }
     }
 
     char *default_shell_argv[] = { "/system/bin/sh", NULL };
@@ -128,7 +146,7 @@ int main(int argc, char **argv) {
         exec_argc = 1;
         exec_argv = default_shell_argv;
         use_pty = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
-    } else if (strcmp(argv[arg_idx], "-c") == 0) {
+    } else if (!direct_exec && strcmp(argv[arg_idx], "-c") == 0) {
         if (arg_idx + 1 >= argc) {
             fprintf(stderr, "asu: -c requires a command string\n");
             return 2;
@@ -148,7 +166,7 @@ int main(int argc, char **argv) {
 
     int sock_fd = connect_host_exec(sock_path);
     if (sock_fd < 0) {
-        fprintf(stderr, "asu: failed to connect to %s: %s\n", sock_path, strerror(errno));
+        fprintf(stderr, "asu: connect %s failed: %s\n", sock_path, strerror(errno));
         return 127;
     }
 
@@ -161,11 +179,19 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (send_exec_request(sock_fd, use_pty, cols, rows, exec_argc, exec_argv) < 0) {
-        fprintf(stderr, "asu: failed to send request: %s\n", strerror(errno));
+    char cwd_buf[PATH_MAX];
+    const char *cwd = getcwd(cwd_buf, sizeof(cwd_buf));
+    if (send_exec_v2(sock_fd, use_pty, cols, rows, cwd ? cwd : "", exec_argc, exec_argv) < 0) {
+        fprintf(stderr, "asu: send request failed: %s\n", strerror(errno));
         close(sock_fd);
         return 127;
     }
+
+    struct sigaction sa_sig;
+    memset(&sa_sig, 0, sizeof(sa_sig));
+    sa_sig.sa_handler = on_forward_sig;
+    sigaction(SIGTERM, &sa_sig, NULL);
+    sigaction(SIGHUP, &sa_sig, NULL);
 
     if (use_pty) {
         if (tcgetattr(STDIN_FILENO, &g_orig_termios) == 0) {
@@ -176,25 +202,37 @@ int main(int argc, char **argv) {
                 atexit(restore_tty);
             }
         }
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = on_sigwinch;
-        sigaction(SIGWINCH, &sa, NULL);
+        struct sigaction sa_w;
+        memset(&sa_w, 0, sizeof(sa_w));
+        sa_w.sa_handler = on_sigwinch;
+        sigaction(SIGWINCH, &sa_w, NULL);
+    } else {
+        sigaction(SIGINT, &sa_sig, NULL);
     }
 
-    int exit_code = 0;
+    int exit_code = 127;
     bool stdin_open = true;
-    uint8_t *frame_buf = malloc(65536);
     size_t frame_cap = 65536;
+    uint8_t *frame_buf = malloc(frame_cap);
     if (!frame_buf) {
         close(sock_fd);
-        return 1;
+        restore_tty();
+        return 127;
     }
 
     while (1) {
         if (g_got_winch) {
             g_got_winch = 0;
             if (use_pty) send_winch(sock_fd);
+        }
+        if (g_pending_sig) {
+            int sig = (int)g_pending_sig;
+            g_pending_sig = 0;
+            send_signal_frame(sock_fd, sig);
+            if (use_pty && (sig == SIGTERM || sig == SIGHUP)) {
+                exit_code = 128 + sig;
+                break;
+            }
         }
 
         struct pollfd pfds[2];
@@ -215,9 +253,7 @@ int main(int argc, char **argv) {
             uint8_t inbuf[16384];
             ssize_t n = read(STDIN_FILENO, inbuf, sizeof(inbuf));
             if (n > 0) {
-                if (marks_send_frame(sock_fd, MARKS_FRAME_STDIN, inbuf, (uint32_t)n) < 0) {
-                    break;
-                }
+                if (marks_send_frame(sock_fd, MARKS_FRAME_STDIN, inbuf, (uint32_t)n) < 0) break;
             } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
                 marks_send_frame(sock_fd, MARKS_FRAME_STDIN, NULL, 0);
                 stdin_open = false;
@@ -227,26 +263,19 @@ int main(int argc, char **argv) {
         if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             uint8_t ftype = 0;
             uint32_t flen = 0;
-            int hrc = marks_recv_frame_hdr(sock_fd, &ftype, &flen);
-            if (hrc != 0) break;
-
+            if (marks_recv_frame_hdr(sock_fd, &ftype, &flen) != 0) break;
             if (flen > MARKS_MAX_FRAME_PAYLOAD) {
-                fprintf(stderr, "asu: protocol frame too large (%u)\n", flen);
+                fprintf(stderr, "asu: frame too large (%u)\n", flen);
                 exit_code = 127;
                 break;
             }
             if (flen > frame_cap) {
                 uint8_t *nb = realloc(frame_buf, flen);
-                if (!nb) {
-                    exit_code = 1;
-                    break;
-                }
+                if (!nb) { exit_code = 127; break; }
                 frame_buf = nb;
                 frame_cap = flen;
             }
-            if (flen > 0) {
-                if (marks_read_all(sock_fd, frame_buf, flen) != 0) break;
-            }
+            if (flen > 0 && marks_read_all(sock_fd, frame_buf, flen) != 0) break;
 
             if (ftype == MARKS_FRAME_STDOUT) {
                 marks_write_all(STDOUT_FILENO, frame_buf, flen);

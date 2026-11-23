@@ -8,8 +8,8 @@ import java.io.IOException
 import java.util.zip.GZIPInputStream
 
 /**
- * Extracts the bundled Ubuntu 26.04.1 LTS base archive into <filesDir>/rootfs
- * and runs bootstrap-marks.sh via system root (Magisk su).
+ * Extracts the bundled Ubuntu 26.04.1 LTS base archive into <filesDir>/rootfs,
+ * seeds layered persistence directories (<filesDir>/persist), and runs bootstrap-marks.sh.
  */
 object RootfsInstaller {
     private const val TAG = "RootfsInstaller"
@@ -31,12 +31,64 @@ object RootfsInstaller {
         return File(filesDir, ".marks-installed-version").exists()
     }
 
+    fun gracefulStopDaemon(
+        context: Context,
+        suBin: String = findSuBinary(),
+        killSessions: Boolean = true,
+    ) {
+        val sockPath = RootDaemonManager.socketPath(context)
+        if (RootDaemonManager.ping(sockPath)) {
+            if (killSessions) {
+                RootDaemonManager.killAllSessions(sockPath)
+            }
+            RootDaemonManager.shutdownDaemon(sockPath)
+            val deadline = System.currentTimeMillis() + 2000L
+            while (System.currentTimeMillis() < deadline && RootDaemonManager.ping(sockPath)) {
+                Thread.sleep(50L)
+            }
+        }
+
+        val runDirFile = File(context.filesDir, "run")
+        if (!runDirFile.exists()) return
+        val runDir = runDirFile.absolutePath
+        val stopWorkers = if (killSessions) {
+            """
+            for f in '$runDir'/sessions/sess-*.json; do
+                [ -f "${'$'}f" ] || continue
+                wpid=$(sed -n 's/.*"workerPid":\([0-9]*\).*/\1/p' "${'$'}f" | head -n1)
+                if [ -n "${'$'}wpid" ]; then
+                    kill -TERM "${'$'}wpid" 2>/dev/null || true
+                    i=0; while [ "${'$'}i" -lt 10 ] && kill -0 "${'$'}wpid" 2>/dev/null; do sleep 0.05; i=$((i+1)); done
+                    kill -0 "${'$'}wpid" 2>/dev/null && kill -KILL "${'$'}wpid" 2>/dev/null || true
+                fi
+            done
+            """.trimIndent()
+        } else {
+            ""
+        }
+
+        val pidFile = "$runDir/rootd.pid"
+        val cleanupCmd = """
+            $stopWorkers
+            if [ -f '$pidFile' ]; then
+                rpid=$(cat '$pidFile' 2>/dev/null || true)
+                if [ -n "${'$'}rpid" ]; then
+                    kill -TERM "${'$'}rpid" 2>/dev/null || true
+                    i=0; while [ "${'$'}i" -lt 10 ] && kill -0 "${'$'}rpid" 2>/dev/null; do sleep 0.05; i=$((i+1)); done
+                    kill -0 "${'$'}rpid" 2>/dev/null && kill -KILL "${'$'}rpid" 2>/dev/null || true
+                fi
+            fi
+        """.trimIndent()
+        runSuCommand(suBin, cleanupCmd)
+    }
+
     fun ensureInstalled(
         context: Context,
         onProgress: (String) -> Unit,
     ) {
         val filesDir = context.filesDir
         val rootfs = File(filesDir, "rootfs")
+        val persistDir = File(filesDir, "persist")
         val marker = File(filesDir, ".marks-installed-version")
         val suBin = findSuBinary()
         val currentVersion = "${BuildConfig.VERSION_CODE}"
@@ -61,10 +113,10 @@ object RootfsInstaller {
                 else -> throw IOException("Missing Ubuntu rootfs asset in APK")
             }
 
+            gracefulStopDaemon(context, suBin, killSessions = true)
             val rootfsPath = rootfs.absolutePath
-            val pidFile = File(filesDir, "run/rootd.pid").absolutePath
             val rootdBin = File(context.applicationInfo.nativeLibraryDir, "libmarks_rootd.so").absolutePath
-            val tarCmd = "if [ -f '$pidFile' ]; then kill -9 \$(cat '$pidFile') 2>/dev/null || true; fi; rm -rf '$rootfsPath' '${filesDir.absolutePath}/run' && mkdir -p '$rootfsPath' && '$rootdBin' --extract-tar - '$rootfsPath'"
+            val tarCmd = "rm -rf '$rootfsPath' '${filesDir.absolutePath}/run' && mkdir -p '$rootfsPath' && '$rootdBin' --extract-tar - '$rootfsPath'"
 
             val proc = ProcessBuilder(suBin, "-c", tarCmd)
                 .redirectErrorStream(true)
@@ -110,7 +162,9 @@ object RootfsInstaller {
 
         if (installedVersion != currentVersion) {
             onProgress("正在配置 MarkS 底层兼容层...")
-            runBootstrap(context, suBin, rootfs, currentVersion)
+            ensurePersistSeeded(suBin, filesDir, rootfs)
+            runBootstrap(context, suBin, rootfs, persistDir, currentVersion)
+            grantAllFilesAccess(suBin)
             marker.writeText(currentVersion)
         }
     }
@@ -119,23 +173,70 @@ object RootfsInstaller {
         context: Context,
         onProgress: (String) -> Unit,
     ) {
+        resetContainer(context, clearPersist = false, onProgress = onProgress)
+    }
+
+    fun resetContainer(
+        context: Context,
+        clearPersist: Boolean = false,
+        onProgress: (String) -> Unit,
+    ) {
         val suBin = findSuBinary()
         val filesDir = context.filesDir
         val rootfsPath = File(filesDir, "rootfs").absolutePath
-        val pidFile = File(filesDir, "run/rootd.pid").absolutePath
+        val runPath = File(filesDir, "run").absolutePath
+        val persistPath = File(filesDir, "persist").absolutePath
         File(filesDir, ".marks-installed-version").delete()
-        onProgress("正在停止 marks-rootd 并重置容器...")
-        runSuCommand(
-            suBin,
-            "if [ -f '$pidFile' ]; then kill -9 \$(cat '$pidFile') 2>/dev/null || true; fi; rm -rf '$rootfsPath' '${filesDir.absolutePath}/run'",
+        onProgress(
+            if (clearPersist) "正在停止守护并清除容器与持久化数据..."
+            else "正在优雅停止守护并重建基础系统（保留持久化数据）...",
         )
+        gracefulStopDaemon(context, suBin, killSessions = true)
+        val rmTargets = if (clearPersist) "'$rootfsPath' '$runPath' '$persistPath'" else "'$rootfsPath' '$runPath'"
+        runSuCommand(suBin, "rm -rf $rmTargets")
         ensureInstalled(context, onProgress)
+    }
+
+    private fun ensurePersistSeeded(suBin: String, filesDir: File, rootfs: File) {
+        val persistPath = File(filesDir, "persist").absolutePath
+        val rootfsPath = rootfs.absolutePath
+        val cmd = """
+            mkdir -p '$persistPath'
+            seed_layer() {
+                src="$rootfsPath/${'$'}1"; dst="$persistPath/${'$'}2"; mode="${'$'}3"
+                mkdir -p "${'$'}dst" && chmod "${'$'}mode" "${'$'}dst"
+                if [ ! -f "${'$'}dst/.marks-seeded" ]; then
+                    if [ -d "${'$'}src" ]; then
+                        cp -a "${'$'}src/." "${'$'}dst/" 2>/dev/null || cp -rpf "${'$'}src/." "${'$'}dst/" 2>/dev/null || true
+                    fi
+                    : > "${'$'}dst/.marks-seeded"
+                fi
+            }
+            seed_layer root root 0700
+            seed_layer home home 0755
+            seed_layer usr/local usr_local 0755
+        """.trimIndent()
+        val (rc, out) = runSuCommand(suBin, cmd)
+        if (rc != 0) {
+            Log.w(TAG, "ensurePersistSeeded warning rc=$rc: $out")
+        }
+    }
+
+    private fun grantAllFilesAccess(suBin: String) {
+        val (rc, out) = runSuCommand(
+            suBin,
+            "appops set ${BuildConfig.APPLICATION_ID} MANAGE_EXTERNAL_STORAGE allow 2>&1 || true",
+        )
+        if (rc != 0) {
+            Log.w(TAG, "appops MANAGE_EXTERNAL_STORAGE warning rc=$rc: $out")
+        }
     }
 
     private fun runBootstrap(
         context: Context,
         suBin: String,
         rootfs: File,
+        persistDir: File,
         versionTag: String,
     ) {
         val filesDir = context.filesDir
@@ -154,7 +255,7 @@ object RootfsInstaller {
         val cmd = buildString {
             append("mkdir -p '$rootfsPath/usr/share/terminfo' && ")
             append("cp -f '${terminfoFile.absolutePath}' '$rootfsPath/usr/share/terminfo/xterm-ghostty.terminfo' && ")
-            append("sh '${bootstrapFile.absolutePath}' '$rootfsPath' '$nativeDir' && ")
+            append("sh '${bootstrapFile.absolutePath}' '$rootfsPath' '$nativeDir' '${persistDir.absolutePath}' && ")
             append("printf '%s\\n' '$versionTag' > '$rootfsPath/.marks-provisioned'")
         }
         val (rc, output) = runSuCommand(suBin, cmd)

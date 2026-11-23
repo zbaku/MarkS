@@ -11,6 +11,12 @@ interface GhosttyListener {
     fun onPwdChanged(pwd: String)
     fun onClipboardWrite(text: String)
     fun onClipboardRead(): String?
+    fun onClipboardWriteMime(mime: String, data: ByteArray) {
+        if (mime.startsWith("text/plain")) {
+            onClipboardWrite(String(data, Charsets.UTF_8))
+        }
+    }
+    fun onClipboardReadMime(requestedMimes: Array<String>): ByteArray? = null
     fun onNotification(title: String, body: String)
     fun onProgramStatus(
         state: Int,
@@ -78,7 +84,7 @@ object GhosttyNative {
     const val KEY_F1 = 121
     const val KEY_F12 = 132
 
-    // Mouse actions & buttons (GhosttyMouseAction / GhosttyMouseButton)
+    // Mouse actions & buttons
     const val MOUSE_ACTION_PRESS = 0
     const val MOUSE_ACTION_RELEASE = 1
     const val MOUSE_ACTION_MOTION = 2
@@ -96,7 +102,7 @@ object GhosttyNative {
     const val SCROLL_DELTA = 2
     const val SCROLL_ROW = 3
 
-    // Selection gesture event types (GhosttySelectionGestureEventType)
+    // Selection gesture event types
     const val SEL_PRESS = 0
     const val SEL_RELEASE = 1
     const val SEL_DRAG = 2
@@ -132,6 +138,25 @@ object GhosttyNative {
     const val PROGRAM_STATUS_ERROR = 4
     const val PROGRAM_STATUS_CLEAR = 5
 
+    const val SEARCH_STATUS_RUNNING = 0
+    const val SEARCH_STATUS_FEED_REQUIRED = 1
+    const val SEARCH_STATUS_COMPLETE = 2
+
+    const val COMPRESS_UNSUPPORTED = 0
+    const val COMPRESS_PENDING = 1
+    const val COMPRESS_COMPLETE = 2
+
+    fun packClipboardMime(mime: String, data: ByteArray): ByteArray {
+        val mb = mime.toByteArray(Charsets.UTF_8)
+        require(mb.size <= 0xFFFF) { "MIME type too long" }
+        val out = ByteArray(2 + mb.size + data.size)
+        out[0] = ((mb.size ushr 8) and 0xFF).toByte()
+        out[1] = (mb.size and 0xFF).toByte()
+        System.arraycopy(mb, 0, out, 2, mb.size)
+        System.arraycopy(data, 0, out, 2 + mb.size, data.size)
+        return out
+    }
+
     @JvmStatic external fun nativeCreate(
         cols: Int,
         rows: Int,
@@ -145,11 +170,11 @@ object GhosttyNative {
     @JvmStatic external fun nativeFeedBytes(handle: Long, data: ByteArray, offset: Int, len: Int)
     @JvmStatic external fun nativeWriteBytes(handle: Long, data: ByteArray): Boolean
     @JvmStatic external fun nativeResize(handle: Long, cols: Int, rows: Int, cellW: Int, cellH: Int)
-    @JvmStatic external fun nativeUpdateAndPackSnapshot(
-        handle: Long,
-        directBuf: ByteBuffer,
-        forceFull: Boolean,
-    ): Int
+    @JvmStatic external fun nativeUpdateAndPackSnapshot(handle: Long, directBuf: ByteBuffer, forceFull: Boolean): Int
+    @JvmStatic external fun nativeEncodeSnapshot(handle: Long): ByteArray?
+    @JvmStatic external fun nativeRestoreSnapshot(handle: Long, data: ByteArray): Boolean
+    @JvmStatic external fun nativeCompressScrollback(handle: Long, full: Boolean): Int
+    @JvmStatic external fun nativeGetMemoryUsage(handle: Long): LongArray?
 
     @JvmStatic external fun nativeEncodeKey(
         handle: Long,
@@ -174,6 +199,7 @@ object GhosttyNative {
     ): ByteArray?
 
     @JvmStatic external fun nativePasteText(handle: Long, text: String, isClipboard: Boolean): Boolean
+    @JvmStatic external fun nativePasteMime(handle: Long, mime: String, data: ByteArray, isClipboard: Boolean): Boolean
     @JvmStatic external fun nativeScrollViewport(handle: Long, behaviorTag: Int, deltaOrRow: Int)
     @JvmStatic external fun nativeSelectionGesture(
         handle: Long,
@@ -188,4 +214,12 @@ object GhosttyNative {
     @JvmStatic external fun nativeGetSelectedText(handle: Long): String?
     @JvmStatic external fun nativeClearSelection(handle: Long)
     @JvmStatic external fun nativeIsRenderHeld(handle: Long): Boolean
+
+    @JvmStatic external fun nativeSearchStart(handle: Long, query: String?, caseSensitive: Boolean): Boolean
+    @JvmStatic external fun nativeSearchStep(handle: Long): IntArray?
+    @JvmStatic external fun nativeSearchSelect(handle: Long, nextOlder: Boolean): IntArray?
+    @JvmStatic external fun nativeSearchGetViewportMatches(handle: Long): IntArray?
+    @JvmStatic external fun nativeSearchClear(handle: Long)
+
+    @JvmStatic external fun nativeBindUnixServerSocket(path: String, mode: Int): Int
 }
