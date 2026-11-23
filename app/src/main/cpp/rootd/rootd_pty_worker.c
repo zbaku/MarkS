@@ -199,6 +199,7 @@ static int spawn_shell(pty_worker_t *w) {
         if (slave > 2) close(slave);
         rootd_apply_android_groups();
         rootd_set_clean_env();
+        if (w->uuid[0]) setenv("MARKS_SESSION_UUID", w->uuid, 1);
         if (chdir("/root") < 0) (void)chdir("/");
         if (access("/bin/bash", X_OK) == 0) execl("/bin/bash", "bash", "-l", (char *)NULL);
         execl("/bin/sh", "sh", "-l", (char *)NULL);
@@ -288,7 +289,7 @@ static bool handle_ctrl_conn(pty_worker_t *w, int cfd) {
         return false;
     }
     if (strcmp(line, "KILL") == 0) {
-        if (w->shell_pid > 1) rootd_kill_process_tree(w->shell_pid);
+        if (w->shell_pid > 1) rootd_kill_session_tree(w->shell_pid, w->uuid);
         marks_write_all(cfd, "OK\n", 3);
         close(cfd);
         return true;
@@ -383,7 +384,7 @@ void rootd_pty_worker_main(int id, const char *uuid, uint16_t cols, uint16_t row
     }
 
     if (w.shell_pid > 1) {
-        rootd_kill_process_tree(w.shell_pid);
+        rootd_kill_session_tree(w.shell_pid, w.uuid);
         waitpid(w.shell_pid, NULL, WNOHANG);
     }
     if (w.pty_master >= 0) close(w.pty_master);

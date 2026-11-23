@@ -30,6 +30,7 @@ import kotlinx.coroutines.launch
  */
 class MainActivity : ComponentActivity() {
     private var incomingIntent by mutableStateOf<Intent?>(null)
+    private var activeAppState: TerminalAppState? = null
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -61,10 +62,14 @@ class MainActivity : ComponentActivity() {
                     },
                 )
             }
+            activeAppState = appState
 
             DisposableEffect(appState) {
                 appState.startOrReconnect(resetKind = null)
-                onDispose { appState.dispose() }
+                onDispose {
+                    activeAppState = null
+                    appState.dispose()
+                }
             }
 
             LaunchedEffect(incomingIntent) {
@@ -73,6 +78,11 @@ class MainActivity : ComponentActivity() {
 
             TerminalScreen(state = appState, drawerState = drawerState)
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        activeAppState?.saveAllSnapshotsAsync()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -96,10 +106,15 @@ class MainActivity : ComponentActivity() {
         if (!debugView.isNullOrBlank()) {
             appState.applyDebugView(debugView)
         }
+        val debugAction = intent.getStringExtra(EXTRA_DEBUG_ACTION)
+        if (!debugAction.isNullOrBlank()) {
+            appState.queueDebugAction(debugAction)
+        }
     }
 
     companion object {
         const val EXTRA_SESSION_ID = "session_id"
         const val EXTRA_DEBUG_VIEW = "debug_view"
+        const val EXTRA_DEBUG_ACTION = "debug_action"
     }
 }

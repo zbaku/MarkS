@@ -1,0 +1,176 @@
+package com.marks.terminal.state
+
+import com.marks.terminal.vt.AttachHeader
+import com.marks.terminal.vt.GhosttyNative
+import com.marks.terminal.vt.VtMemoryUsage
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class TerminalScrollbackManagerTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private class FakeRecoverySession(
+        var restoreResult: Boolean = true,
+        var fromSeqHeader: AttachHeader? = AttachHeader(replayBytes = 128L, currentByteSeq = 5128L, historyTruncated = false),
+        var cleanHeader: AttachHeader? = AttachHeader(replayBytes = 1024L, currentByteSeq = 5128L, historyTruncated = false),
+        var usage: VtMemoryUsage? = null,
+        var compressReturn: Int = GhosttyNative.COMPRESS_COMPLETE,
+    ) : VtRecoverySession {
+        var restoreCalls = 0
+        var attachFromSeqCalls = 0
+        var attachCleanCalls = 0
+        var compressFullCalls = 0
+        var compressIncrementalCalls = 0
+
+        override fun encodeSnapshot(): ByteArray = byteArrayOf(1, 2, 3)
+        override fun restoreSnapshot(data: ByteArray): Boolean {
+            restoreCalls++
+            return restoreResult
+        }
+
+        override fun attachClean(sockPath: String, cols: Int, rows: Int): AttachHeader? {
+            attachCleanCalls++
+            return cleanHeader
+        }
+
+        override fun attachFromSeq(sockPath: String, cols: Int, rows: Int, fromSeq: Long): AttachHeader? {
+            attachFromSeqCalls++
+            return fromSeqHeader
+        }
+
+        override fun memoryUsage(): VtMemoryUsage? = usage
+        override fun compressScrollback(full: Boolean): Int {
+            if (full) compressFullCalls++ else compressIncrementalCalls++
+            return compressReturn
+        }
+    }
+
+    @Test
+    fun viewportStateTracksUnreadAndResetsOnAltScreenOrUserInput() {
+        val mgr = TerminalScrollbackManager(tempFolder.newFolder("snaps1"))
+        val initial = ScrollViewportState()
+
+        val scrolledUp = mgr.evaluateViewport(initial, isAltScreen = false, scrollOffsetFromBottom = 18, newOutputLines = 7)
+        assertFalse(scrolledUp.viewportAtBottom)
+        assertTrue(scrolledUp.showJumpToBottomFab)
+        assertEquals(7, scrolledUp.unreadLinesWhileScrolledUp)
+
+        val moreOutput = mgr.evaluateViewport(scrolledUp, isAltScreen = false, scrollOffsetFromBottom = 25, newOutputLines = 12)
+        assertEquals(19, moreOutput.unreadLinesWhileScrolledUp)
+
+        val altScreen = mgr.evaluateViewport(moreOutput, isAltScreen = true, scrollOffsetFromBottom = 10, newOutputLines = 5)
+        assertTrue(altScreen.isAltScreen)
+        assertFalse(altScreen.showJumpToBottomFab)
+        assertEquals(0, altScreen.unreadLinesWhileScrolledUp)
+
+        val jumped = mgr.onUserTypedOrJumpToBottom(moreOutput)
+        assertTrue(jumped.viewportAtBottom)
+        assertFalse(jumped.showJumpToBottomFab)
+        assertEquals(0, jumped.unreadLinesWhileScrolledUp)
+    }
+
+    @Test
+    fun decideRestoreStrategyValidatesDimensionsAndRingWindow() {
+        val mgr = TerminalScrollbackManager(tempFolder.newFolder("snaps2"), ringSizeBytes = 2048L)
+        val snap = SavedVtSnapshot("u1", cols = 80, rows = 24, byteSeq = 1000L, savedAtMs = 1L, payload = byteArrayOf(9, 8, 7))
+
+        assertEquals(RestoreStrategy.SNAPSHOT_PLUS_DELTA, mgr.decideRestoreStrategy(snap, 80, 24, 3048L))
+        assertEquals(RestoreStrategy.CLEAN_RING_REPLAY, mgr.decideRestoreStrategy(snap, 100, 24, 1500L))
+        assertEquals(RestoreStrategy.CLEAN_RING_REPLAY, mgr.decideRestoreStrategy(snap, 80, 24, 3049L))
+        assertEquals(RestoreStrategy.CLEAN_RING_REPLAY, mgr.decideRestoreStrategy(snap, 80, 24, 500L))
+        assertEquals(RestoreStrategy.CLEAN_RING_REPLAY, mgr.decideRestoreStrategy(snap, 80, 24, 1500L, daemonTruncatedOrMissing = true))
+        assertEquals(RestoreStrategy.CLEAN_RING_REPLAY, mgr.decideRestoreStrategy(null, 80, 24, 1500L))
+    }
+
+    @Test
+    fun snapshotPersistenceIsAtomicAndRejectsCorruption() {
+        val dir = tempFolder.newFolder("snaps3")
+        val mgr = TerminalScrollbackManager(dir)
+        val payload = "snapshot-payload-v1".encodeToByteArray()
+
+        assertTrue(mgr.saveSnapshot("sess-abc", 90, 40, byteSeq = 12345L, payload = payload, nowMs = 999L))
+        val loaded = mgr.loadSnapshot("sess-abc")
+        assertNotNull(loaded)
+        assertEquals(90, loaded!!.cols)
+        assertEquals(40, loaded.rows)
+        assertEquals(12345L, loaded.byteSeq)
+        assertArrayEquals(payload, loaded.payload)
+
+        // Corrupt last byte and confirm CRC guard rejects it.
+        val snapFile = File(dir, "sess-abc.snap")
+        val bytes = snapFile.readBytes()
+        bytes[bytes.lastIndex] = (bytes.last().toInt() xor 0xFF).toByte()
+        snapFile.writeBytes(bytes)
+        assertNull(mgr.loadSnapshot("sess-abc"))
+
+        // Prune stale files and leftover .tmp.
+        mgr.saveSnapshot("keep-1", 80, 24, 10L, byteArrayOf(1))
+        File(dir, "orphan.snap").writeBytes(byteArrayOf(1, 2, 3))
+        File(dir, "broken.snap.tmp").writeBytes(byteArrayOf(1, 2, 3))
+        mgr.pruneSnapshots(setOf("keep-1"))
+        assertNotNull(mgr.loadSnapshot("keep-1"))
+        assertFalse(File(dir, "orphan.snap").exists())
+        assertFalse(File(dir, "broken.snap.tmp").exists())
+    }
+
+    @Test
+    fun attachWithRecoveryFallsBackToCleanReplayOnTruncationOrDecodeError() {
+        val dir = tempFolder.newFolder("snaps4")
+        val mgr = TerminalScrollbackManager(dir)
+        mgr.saveSnapshot("uuid-1", 80, 24, byteSeq = 5000L, payload = byteArrayOf(5, 6, 7))
+
+        val fastFake = FakeRecoverySession()
+        val fastRes = mgr.attachWithRecovery(fastFake, "/sock", "uuid-1", 80, 24, daemonByteSeq = 5500L)
+        assertTrue(fastRes.attached)
+        assertEquals(RestoreStrategy.SNAPSHOT_PLUS_DELTA, fastRes.strategy)
+        assertTrue(fastRes.snapshotRestored)
+        assertEquals(1, fastFake.restoreCalls)
+        assertEquals(1, fastFake.attachFromSeqCalls)
+        assertEquals(0, fastFake.attachCleanCalls)
+
+        // Truncation mid-PASSFD must erase bad snapshot and fall back cleanly to fresh VT.
+        val truncFake = FakeRecoverySession(fromSeqHeader = AttachHeader(2048L, 9000L, historyTruncated = true))
+        val cleanReplacement = FakeRecoverySession()
+        val truncRes = mgr.attachWithRecovery(truncFake, "/sock", "uuid-1", 80, 24, daemonByteSeq = 5500L) { cleanReplacement }
+        assertTrue(truncRes.attached)
+        assertEquals(RestoreStrategy.CLEAN_RING_REPLAY, truncRes.strategy)
+        assertFalse(truncRes.snapshotRestored)
+        assertEquals(1, cleanReplacement.attachCleanCalls)
+        assertNull(mgr.loadSnapshot("uuid-1"))
+    }
+
+    @Test
+    fun memoryCompressionTriggersIncrementalThenFullCap() {
+        val mgr = TerminalScrollbackManager(
+            tempFolder.newFolder("snaps5"),
+            softMemoryBudgetBytes = 1000L,
+            hardMemoryCapBytes = 2000L,
+        )
+        val low = FakeRecoverySession(usage = VtMemoryUsage(true, 10, 500L, 0L, 0L, 0L))
+        assertEquals(CompressOutcome.UNDER_BUDGET, mgr.maybeCompressIncremental(low))
+
+        val medium = FakeRecoverySession(
+            usage = VtMemoryUsage(true, 30, 1500L, 0L, 0L, 0L),
+            compressReturn = GhosttyNative.COMPRESS_PENDING,
+        )
+        assertEquals(CompressOutcome.INCREMENTAL_PENDING, mgr.maybeCompressIncremental(medium, maxIncrementalSteps = 2))
+        assertEquals(2, medium.compressIncrementalCalls)
+        assertEquals(0, medium.compressFullCalls)
+
+        val high = FakeRecoverySession(
+            usage = VtMemoryUsage(true, 60, 2500L, 0L, 0L, 0L),
+            compressReturn = GhosttyNative.COMPRESS_COMPLETE,
+        )
+        assertEquals(CompressOutcome.COMPRESSED, mgr.maybeCompressIncremental(high))
+        assertEquals(1, high.compressFullCalls)
+    }
+}

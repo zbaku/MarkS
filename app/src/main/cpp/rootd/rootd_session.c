@@ -59,9 +59,50 @@ static bool read_proc_ppid(pid_t pid, pid_t *ppid_out) {
     return false;
 }
 
-static void collect_tree_pids(pid_t root_pid, pid_t *list, int *count, int max_count) {
-    if (root_pid <= 1 || *count >= max_count) return;
-    list[(*count)++] = root_pid;
+static void append_unique_pid(pid_t *list, int *count, int max_count, pid_t p) {
+    if (p <= 1 || p == getpid() || *count >= max_count) return;
+    for (int k = 0; k < *count; k++) {
+        if (list[k] == p) return;
+    }
+    list[(*count)++] = p;
+}
+
+static bool proc_has_env_marker(pid_t pid, const char *needle, size_t nlen) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/environ", (int)pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[16384];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    size_t pos = 0;
+    while (pos < (size_t)n) {
+        size_t len = strlen(buf + pos);
+        if (len == nlen && memcmp(buf + pos, needle, nlen) == 0) return true;
+        pos += len + 1;
+    }
+    return false;
+}
+
+static void collect_tree_pids(pid_t root_pid, const char *uuid, pid_t *list, int *count, int max_count) {
+    if (*count >= max_count) return;
+    if (root_pid > 1) append_unique_pid(list, count, max_count, root_pid);
+    if (uuid && uuid[0]) {
+        char needle[96];
+        int nl = snprintf(needle, sizeof(needle), "MARKS_SESSION_UUID=%s", uuid);
+        DIR *ed = opendir("/proc");
+        if (ed && nl > 0) {
+            struct dirent *ede;
+            while ((ede = readdir(ed)) != NULL && *count < max_count) {
+                if (!isdigit((unsigned char)ede->d_name[0])) continue;
+                pid_t p = (pid_t)atoi(ede->d_name);
+                if (proc_has_env_marker(p, needle, (size_t)nl)) append_unique_pid(list, count, max_count, p);
+            }
+            closedir(ed);
+        }
+    }
     for (int idx = 0; idx < *count && *count < max_count; idx++) {
         pid_t parent = list[idx];
         DIR *d = opendir("/proc");
@@ -72,24 +113,18 @@ static void collect_tree_pids(pid_t root_pid, pid_t *list, int *count, int max_c
             pid_t p = (pid_t)atoi(de->d_name);
             if (p <= 1 || p == getpid()) continue;
             pid_t pp = 0;
-            if (read_proc_ppid(p, &pp) && pp == parent) {
-                bool dup = false;
-                for (int k = 0; k < *count; k++) {
-                    if (list[k] == p) { dup = true; break; }
-                }
-                if (!dup) list[(*count)++] = p;
-            }
+            if (read_proc_ppid(p, &pp) && pp == parent) append_unique_pid(list, count, max_count, p);
         }
         closedir(d);
     }
 }
 
-void rootd_kill_process_tree(pid_t root_pid) {
-    if (root_pid <= 1) return;
+void rootd_kill_session_tree(pid_t root_pid, const char *uuid) {
+    if (root_pid <= 1 && (!uuid || !uuid[0])) return;
     pid_t pids[512];
     int count = 0;
-    collect_tree_pids(root_pid, pids, &count, 512);
-    kill(-root_pid, SIGHUP);
+    collect_tree_pids(root_pid, uuid, pids, &count, 512);
+    if (root_pid > 1) kill(-root_pid, SIGHUP);
     for (int i = count - 1; i >= 0; i--) kill(pids[i], SIGTERM);
 
     bool any_alive = false;
@@ -102,9 +137,13 @@ void rootd_kill_process_tree(pid_t root_pid) {
         usleep(25000);
     }
     if (any_alive) {
-        kill(-root_pid, SIGKILL);
+        if (root_pid > 1) kill(-root_pid, SIGKILL);
         for (int i = count - 1; i >= 0; i--) kill(pids[i], SIGKILL);
     }
+}
+
+void rootd_kill_process_tree(pid_t root_pid) {
+    rootd_kill_session_tree(root_pid, NULL);
 }
 
 static bool query_worker_status(const char *sock_path, rootd_session_ref_t *out) {
@@ -319,7 +358,7 @@ int rootd_session_kill(int id) {
         rootd_read_line_fd(wfd, resp, sizeof(resp));
         close(wfd);
     } else if (s->shell_pid > 1) {
-        rootd_kill_process_tree(s->shell_pid);
+        rootd_kill_session_tree(s->shell_pid, s->uuid);
         if (s->worker_pid > 1) kill(s->worker_pid, SIGKILL);
     }
     unlink(s->sock_path);

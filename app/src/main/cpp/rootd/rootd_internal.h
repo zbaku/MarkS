@@ -77,6 +77,7 @@ int rootd_session_kill(int id);
 void rootd_session_kill_all(void);
 int rootd_session_count_alive(void);
 void rootd_kill_process_tree(pid_t root_pid);
+void rootd_kill_session_tree(pid_t root_pid, const char *uuid);
 
 // Detached per-session PTY worker (rootd_pty_worker.c)
 void rootd_pty_worker_main(int id, const char *uuid, uint16_t cols, uint16_t rows,
