@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.marks.terminal.service.BridgeClipboardAndInfo
 import com.marks.terminal.service.DebugSelfTestRunner
 import com.marks.terminal.service.RootDaemonManager
 import com.marks.terminal.service.RootfsInstaller
@@ -100,7 +101,7 @@ class TerminalAppState(
                 updateForegroundNotification()
                 isReady = true
                 pendingDebugView?.let { v -> pendingDebugView = null; applyDebugView(v) }
-                pendingDebugAction?.let { a -> pendingDebugAction = null; scope.launch { DebugSelfTestRunner.run(context, this@TerminalAppState, a) } }
+                pendingDebugAction?.let { a -> pendingDebugAction = null; scope.launch(Dispatchers.IO) { DebugSelfTestRunner.run(context, this@TerminalAppState, a) } }
             } catch (t: Throwable) {
                 bootError = t.message ?: t.javaClass.simpleName
             }
@@ -152,7 +153,13 @@ class TerminalAppState(
         onPwdChanged = { p -> val c = parseOscPwd(p); scope.launch(Dispatchers.Main) { lifecycleManager.updateMetadata(id) { it.copy(cwd = c) }; syncUiSessions() } }
         onClipboardWrite = { txt -> scope.launch(Dispatchers.Main) { copyTextToClipboard(txt) } }
         onClipboardRead = { readTextFromClipboard() }
-        onNotification = { nt, nb -> TerminalForegroundService.postAlert(context, nt.ifBlank { "MarkS" }, nb) }
+        onClipboardWriteMime = { mime, data -> scope.launch(Dispatchers.IO) { BridgeClipboardAndInfo.writeClipboard(context, mime, data) } }
+        onClipboardReadMime = { req ->
+            val (mime, bytes) = BridgeClipboardAndInfo.readClipboard(context, req.any { it.startsWith("image/") })
+            if (bytes.isNotEmpty() && req.any { it == mime || it == "*/*" || (mime.startsWith("text/") && it.startsWith("text/")) }) bytes else null
+        }
+        onBell = { BridgeClipboardAndInfo.vibrateIfEnabled(context) }
+        onNotification = { nt, nb -> TerminalForegroundService.postAlert(context, nt.ifBlank { "MarkS" }, nb, sessionId = id) }
         onProgramStatus = { st, _, prog, _, app, pt, msg -> handleProgramStatus(id, st, prog, app, pt, msg) }
         onClosed = { scope.launch(Dispatchers.Main) { lifecycleManager.markExited(id, 0, 0); syncUiSessions() } }
     }
@@ -234,7 +241,6 @@ class TerminalAppState(
         isScrolledOffBottom = !viewportState.viewportAtBottom
         unreadScrollLines = viewportState.unreadLinesWhileScrolledUp
     }
-
     fun scrollToBottom() {
         terminalViewRef?.scrollToBottom()
         viewportState = scrollbackManager.onUserTypedOrJumpToBottom(viewportState)
@@ -247,7 +253,10 @@ class TerminalAppState(
     fun toggleSoftKeyboard() = terminalViewRef?.toggleSoftKeyboard()
     fun updateSelectionAnchor(anchor: SelectionAnchorRect) { selectionAnchor = anchor }
     fun copySelection() { terminalViewRef?.getSelectedText()?.takeIf { it.isNotEmpty() }?.let { copyTextToClipboard(it); showToast("已复制") }; terminalViewRef?.setDebugSelectionPreview(false); terminalViewRef?.clearSelection() }
-    fun pasteClipboard() { readTextFromClipboard()?.takeIf { it.isNotEmpty() }?.let { clip -> activeSessionId?.let { sessionMap[it]?.pasteText(clip, isClipboard = true) } }; terminalViewRef?.setDebugSelectionPreview(false); terminalViewRef?.clearSelection() }
+    fun pasteClipboard() {
+        activeSessionId?.let { sessionMap[it]?.let { gs -> scope.launch(Dispatchers.IO) { BridgeClipboardAndInfo.pasteClipboardToSession(context, gs) } } }
+        terminalViewRef?.setDebugSelectionPreview(false); terminalViewRef?.clearSelection()
+    }
     fun selectAllVisible() = terminalViewRef?.selectAllVisible()
     fun clearTerminal() { terminalViewRef?.clearSelection(); activeSessionId?.let { sessionMap[it]?.writeBytes("\u001b[2J\u001b[H".toByteArray()) } }
     fun resetTerminal() { terminalViewRef?.clearSelection(); activeSessionId?.let { sessionMap[it]?.writeBytes("\u001bc".toByteArray()) } }
@@ -295,7 +304,7 @@ class TerminalAppState(
     fun queueDebugAction(action: String?) {
         if (action.isNullOrBlank()) return
         if (!isReady) { pendingDebugAction = action; return }
-        scope.launch { DebugSelfTestRunner.run(context, this@TerminalAppState, action) }
+        scope.launch(Dispatchers.IO) { DebugSelfTestRunner.run(context, this@TerminalAppState, action) }
     }
 
     fun copySharedText(text: String) { copyTextToClipboard(text); showToast("已复制分享内容到剪贴板") }

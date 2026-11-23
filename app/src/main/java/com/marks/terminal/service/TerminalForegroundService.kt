@@ -20,12 +20,14 @@ import com.marks.terminal.MainActivity
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Foreground service keeping WakeLock + WifiLock active so MarkS UI & background
- * builds/AI sessions remain responsive while screen-off or backgrounded.
+ * Foreground service keeping WakeLock + WifiLock active, syncing DNS resolv.conf,
+ * and hosting the versioned `app-bridge.sock` server.
  */
 class TerminalForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var dnsSync: NetworkDnsSync? = null
+    private var bridgeServer: AndroidBridgeServer? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -40,6 +42,12 @@ class TerminalForegroundService : Service() {
             setReferenceCounted(false)
             acquire()
         }
+        dnsSync = NetworkDnsSync(this).apply { start() }
+        val proxyMgr = ProxyEnvironmentManager(this)
+        val router = AndroidBridgeRouter(this, proxyMgr)
+        val server = AndroidBridgeServer(AndroidBridgeServer.socketPath(this), router)
+        isBridgeListening = server.start()
+        bridgeServer = server
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -54,11 +62,7 @@ class TerminalForegroundService : Service() {
                 val status = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "Ubuntu 26.04.1 LTS 运行中"
                 val notif = buildOngoingNotification(count, status)
                 if (Build.VERSION.SDK_INT >= 34) {
-                    startForeground(
-                        ONGOING_NOTIF_ID,
-                        notif,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-                    )
+                    startForeground(ONGOING_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 } else {
                     startForeground(ONGOING_NOTIF_ID, notif)
                 }
@@ -68,6 +72,9 @@ class TerminalForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isBridgeListening = false
+        runCatching { bridgeServer?.stop() }
+        runCatching { dnsSync?.stop() }
         runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
         runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
         super.onDestroy()
@@ -79,19 +86,9 @@ class TerminalForegroundService : Service() {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val pi = PendingIntent.getActivity(
-            this,
-            0,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val pi = PendingIntent.getActivity(this, 0, launchIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stopIntent = Intent(this, TerminalForegroundService::class.java).apply { action = ACTION_STOP }
-        val stopPi = PendingIntent.getService(
-            this,
-            1,
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val stopPi = PendingIntent.getService(this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
         return NotificationCompat.Builder(this, CHANNEL_ONGOING)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
@@ -105,6 +102,10 @@ class TerminalForegroundService : Service() {
     }
 
     companion object {
+        @Volatile
+        var isBridgeListening: Boolean = false
+            private set
+
         private const val CHANNEL_ONGOING = "marks_terminal_bg"
         private const val CHANNEL_ALERTS = "marks_terminal_alerts"
         private const val ONGOING_NOTIF_ID = 1001
@@ -118,23 +119,15 @@ class TerminalForegroundService : Service() {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.getNotificationChannel(CHANNEL_ONGOING) == null) {
                 nm.createNotificationChannel(
-                    NotificationChannel(
-                        CHANNEL_ONGOING,
-                        "MarkS 后台终端",
-                        NotificationManager.IMPORTANCE_LOW,
-                    ).apply {
+                    NotificationChannel(CHANNEL_ONGOING, "MarkS 后台终端", NotificationManager.IMPORTANCE_LOW).apply {
                         description = "保持 Ubuntu 终端会话在后台持续运行"
                     },
                 )
             }
             if (nm.getNotificationChannel(CHANNEL_ALERTS) == null) {
                 nm.createNotificationChannel(
-                    NotificationChannel(
-                        CHANNEL_ALERTS,
-                        "MarkS AI 与终端通知",
-                        NotificationManager.IMPORTANCE_HIGH,
-                    ).apply {
-                        description = "来自 CLI 与 AI 工具的 OSC 9 / 777 / 7501 通知"
+                    NotificationChannel(CHANNEL_ALERTS, "MarkS AI 与终端通知", NotificationManager.IMPORTANCE_HIGH).apply {
+                        description = "来自 CLI 与 AI 工具的 OSC 9 / 777 / 7501 与 marks-notify 通知"
                     },
                 )
             }
@@ -151,23 +144,30 @@ class TerminalForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, TerminalForegroundService::class.java).apply { action = ACTION_STOP }
-            runCatching { context.startService(intent) }
+            runCatching { context.startService(Intent(context, TerminalForegroundService::class.java).apply { action = ACTION_STOP }) }
         }
 
-        fun postAlert(context: Context, title: String, body: String) {
+        fun postAlert(
+            context: Context,
+            title: String,
+            body: String,
+            explicitId: Int? = null,
+            sessionId: Int? = null,
+        ): Int {
+            val resolvedId = explicitId?.takeIf { it > 0 && it != ONGOING_NOTIF_ID } ?: alertId.incrementAndGet()
             if (Build.VERSION.SDK_INT >= 33 &&
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
             ) {
-                return
+                return resolvedId
             }
             ensureChannels(context)
             val launchIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                if (sessionId != null && sessionId > 0) putExtra(MainActivity.EXTRA_SESSION_ID, sessionId)
             }
             val pi = PendingIntent.getActivity(
                 context,
-                0,
+                sessionId?.coerceAtLeast(1) ?: 0,
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
@@ -175,12 +175,14 @@ class TerminalForegroundService : Service() {
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(title.ifBlank { "MarkS" })
                 .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setContentIntent(pi)
                 .build()
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(alertId.incrementAndGet(), notif)
+            nm.notify(resolvedId, notif)
+            return resolvedId
         }
     }
 }

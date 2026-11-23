@@ -91,7 +91,7 @@ object RootfsInstaller {
         val persistDir = File(filesDir, "persist")
         val marker = File(filesDir, ".marks-installed-version")
         val suBin = findSuBinary()
-        val currentVersion = "${BuildConfig.VERSION_CODE}"
+        val currentVersion = "${BuildConfig.VERSION_CODE}-r4"
         val installedVersion = if (marker.exists()) runCatching { marker.readText().trim() }.getOrNull() else null
 
         if (installedVersion == currentVersion && RootDaemonManager.ping(RootDaemonManager.socketPath(context))) {

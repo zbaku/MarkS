@@ -3,6 +3,7 @@ package com.marks.terminal
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -20,21 +21,38 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import com.marks.terminal.service.BridgeFileHandlers
+import com.marks.terminal.service.SafHost
 import com.marks.terminal.state.TerminalAppState
 import com.marks.terminal.ui.TerminalScreen
 import kotlinx.coroutines.launch
 
 /**
- * Thin Activity entrypoint: edge-to-edge setup, notification permission,
- * incoming ACTION_SEND / notification session routing, and debug view intents.
+ * Thin Activity entrypoint: edge-to-edge setup, SAF ActivityResult bridge,
+ * incoming ACTION_SEND capture, notification session routing, and debug runners.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), SafHost {
     private var incomingIntent by mutableStateOf<Intent?>(null)
     private var activeAppState: TerminalAppState? = null
+    @Volatile
+    private var pendingSafCallback: ((List<Uri>) -> Unit)? = null
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { /* optional notification permission */ }
+
+    private val safOpenSingle = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        consumeSaf(if (uri != null) listOf(uri) else emptyList())
+    }
+    private val safOpenMulti = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        consumeSaf(uris)
+    }
+    private val safTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        consumeSaf(if (uri != null) listOf(uri) else emptyList())
+    }
+    private val safCreate = registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        consumeSaf(if (uri != null) listOf(uri) else emptyList())
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -49,6 +67,7 @@ class MainActivity : ComponentActivity() {
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
+        BridgeFileHandlers.registerSafHost(this)
         incomingIntent = intent
         setContent {
             val scope = rememberCoroutineScope()
@@ -73,11 +92,20 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(incomingIntent) {
-                incomingIntent?.let { handleIntent(it, appState) }
+                incomingIntent?.let {
+                    incomingIntent = null
+                    handleIntent(it, appState)
+                }
             }
 
             TerminalScreen(state = appState, drawerState = drawerState)
         }
+    }
+
+    override fun onDestroy() {
+        BridgeFileHandlers.registerSafHost(null)
+        consumeSaf(emptyList())
+        super.onDestroy()
     }
 
     override fun onStop() {
@@ -91,25 +119,37 @@ class MainActivity : ComponentActivity() {
         incomingIntent = intent
     }
 
+    override fun launchSafOpen(multiple: Boolean, mimeTypes: Array<String>, onResult: (List<Uri>) -> Unit) = runSaf(onResult) {
+        if (multiple) safOpenMulti.launch(mimeTypes) else safOpenSingle.launch(mimeTypes)
+    }
+
+    override fun launchSafTree(onResult: (List<Uri>) -> Unit) = runSaf(onResult) { safTree.launch(null) }
+
+    override fun launchSafCreate(suggestedName: String, mimeType: String, onResult: (List<Uri>) -> Unit) =
+        runSaf(onResult) { safCreate.launch(suggestedName) }
+
+    private fun runSaf(onResult: (List<Uri>) -> Unit, launch: () -> Unit) {
+        runOnUiThread {
+            pendingSafCallback?.invoke(emptyList())
+            pendingSafCallback = onResult
+            runCatching(launch).onFailure { consumeSaf(emptyList()) }
+        }
+    }
+
+    private fun consumeSaf(uris: List<Uri>) {
+        val cb = pendingSafCallback
+        pendingSafCallback = null
+        cb?.invoke(uris)
+    }
+
     private fun handleIntent(intent: Intent, appState: TerminalAppState) {
-        if (intent.action == Intent.ACTION_SEND) {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-            if (!sharedText.isNullOrEmpty()) {
-                appState.copySharedText(sharedText)
-            }
-        }
+        BridgeFileHandlers.handleIncomingShareIntent(this, intent) { msg -> appState.showToast(msg) }
         val targetSessionId = intent.getIntExtra(EXTRA_SESSION_ID, -1)
-        if (targetSessionId > 0) {
-            appState.focusSessionById(targetSessionId)
-        }
+        if (targetSessionId > 0) appState.focusSessionById(targetSessionId)
         val debugView = intent.getStringExtra(EXTRA_DEBUG_VIEW)
-        if (!debugView.isNullOrBlank()) {
-            appState.applyDebugView(debugView)
-        }
+        if (!debugView.isNullOrBlank()) appState.applyDebugView(debugView)
         val debugAction = intent.getStringExtra(EXTRA_DEBUG_ACTION)
-        if (!debugAction.isNullOrBlank()) {
-            appState.queueDebugAction(debugAction)
-        }
+        if (!debugAction.isNullOrBlank()) appState.queueDebugAction(debugAction)
     }
 
     companion object {

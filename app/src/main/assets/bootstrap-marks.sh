@@ -105,6 +105,9 @@ export MOZ_FAKE_NO_SANDBOX=1
 export ELECTRON_DISABLE_SANDBOX=1
 export NODE_PATH=/usr/local/lib/node_modules
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+if [ -r /run/marks/net/proxy.env ]; then
+    . /run/marks/net/proxy.env
+fi
 if [ -n "${BASH_VERSION:-}" ]; then
     __marks_osc7() {
         printf '\033]7;file://%s%s\033\\' "${HOSTNAME:-ubuntu}" "$PWD"
@@ -203,37 +206,15 @@ done
 exec /bin/bash -l
 EOF
 
-    cat > "$BIN_DIR/xdg-open" <<'EOF'
-#!/bin/sh
-[ $# -ge 1 ] || { echo "Usage: xdg-open <url-or-path>" >&2; exit 2; }
-exec /usr/local/bin/asu -- /system/bin/am start -a android.intent.action.VIEW -d "$1" >/dev/null
-EOF
-    ln -sf xdg-open "$BIN_DIR/open"
-    ln -sf xdg-open "$BIN_DIR/sensible-browser"
-    ln -sf xdg-open "$BIN_DIR/termux-open-url"
-
-    cat > "$BIN_DIR/marks-clip" <<'EOF'
-#!/bin/sh
-name=$(basename "$0")
-mode="auto"
-case "$name" in
-    pbpaste|termux-clipboard-get|wl-paste) mode="get" ;;
-    pbcopy|termux-clipboard-set|wl-copy)   mode="set" ;;
-esac
-for a in "$@"; do
-    case "$a" in
-        -o|--out|--output|get) mode="get" ;;
-        -i|--in|--input|set)   mode="set" ;;
-    esac
-done
-[ "$mode" = "auto" ] && { [ -t 0 ] && mode="get" || mode="set"; }
-if [ "$mode" = "set" ]; then
-    data_b64=$(base64 | tr -d '\n')
-    [ -t 1 ] && printf '\033]52;c;%s\007' "$data_b64"
-fi
-EOF
-    for alias in pbcopy pbpaste xclip xsel wl-copy wl-paste termux-clipboard-get termux-clipboard-set; do
-        ln -sf marks-clip "$BIN_DIR/$alias"
+    rm -f "$BIN_DIR/xdg-open" "$BIN_DIR/marks-clip"
+    for alias in \
+        marks-clip pbcopy pbpaste xclip xsel wl-copy wl-paste termux-clipboard-get termux-clipboard-set \
+        marks-open xdg-open open sensible-browser termux-open-url \
+        marks-share termux-share marks-media-scan termux-media-scan \
+        marks-notify notify-send termux-notification \
+        marks-file-pick marks-file-copy marks-file-info \
+        marks-device-info marks-net-diag marks-vibrate marks-proxy marks-backup marks-doctor; do
+        ln -sf marks-bridge "$BIN_DIR/$alias"
     done
 
     cat > "$BIN_DIR/apk-install" <<'EOF'
@@ -264,15 +245,16 @@ EOF
     cat > "$BIN_DIR/app-crash" <<'EOF'
 #!/bin/sh
 pkg="${1:-}"
-if [ -n "$pkg" ]; then
-    /usr/local/bin/asu -- /system/bin/dumpsys dropbox --print data_app_crash | grep -A 60 -B 5 "$pkg" | tail -n 120 || true
-    echo '--- LOGCAT CRASH ---'
-    /usr/local/bin/asu -- /system/bin/logcat -b crash -d -t 80 | grep -A 20 -B 2 "$pkg" || true
-else
-    /usr/local/bin/asu -- /system/bin/dumpsys dropbox --print data_app_crash | tail -n 120 || true
-    echo '--- LOGCAT CRASH ---'
-    /usr/local/bin/asu -- /system/bin/logcat -b crash -d -t 80 || true
-fi
+for tag in data_app_crash data_app_anr data_app_native_crash; do
+    echo "=== $tag ==="
+    if [ -n "$pkg" ]; then
+        /usr/local/bin/asu -- /system/bin/dumpsys dropbox --print "$tag" | grep -A 40 -B 4 "$pkg" | tail -n 80 || true
+    else
+        /usr/local/bin/asu -- /system/bin/dumpsys dropbox --print "$tag" | tail -n 80 || true
+    fi
+done
+echo '=== TOMBSTONES ==='
+/usr/local/bin/asu -c "ls -lt /data/tombstones 2>/dev/null | head -n 10" || true
 EOF
 
     cat > "$BIN_DIR/ui-dump" <<'EOF'
@@ -302,8 +284,8 @@ esac
 exec /usr/local/bin/asu -- "$bin" "$@"
 EOF
 
-    chmod 0755 "$BIN_DIR/bwrap" "$BIN_DIR/uv" "$BIN_DIR/sudo" "$BIN_DIR/xdg-open" \
-        "$BIN_DIR/marks-clip" "$BIN_DIR/apk-install" "$BIN_DIR/app-crash" "$BIN_DIR/ui-dump" \
+    chmod 0755 "$BIN_DIR/bwrap" "$BIN_DIR/uv" "$BIN_DIR/sudo" \
+        "$BIN_DIR/apk-install" "$BIN_DIR/app-crash" "$BIN_DIR/ui-dump" \
         "$BIN_DIR/top-activity" "$BIN_DIR/droid" "$BIN_DIR/.marks-android-wrap"
 
     for cmd in am pm cmd input screencap screenrecord settings dumpsys wm logcat getprop setprop service appops ime monkey uiautomator; do
