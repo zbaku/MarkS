@@ -1,23 +1,25 @@
 package com.marks.terminal.ui.terminal
 
 import android.content.Context
-import android.util.TypedValue
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
 import android.view.View
 import android.widget.OverScroller
 import com.marks.terminal.vt.GhosttyNative
 import com.marks.terminal.vt.GhosttySession
 import com.marks.terminal.vt.TerminalSnapshot
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Arbitrates terminal touch, pinch-zoom, left-edge drawer swipe, fling scrollback,
- * mouse wheel / mouse-tracking dispatch, and waterdrop selection dragging.
+ * Arbitrates terminal touch, pinch-zoom, left-half real-time drawer pull, fling scrollback,
+ * mouse-tracking dispatch, Style B teardrop handle dragging, long-press-and-drag, and edge auto-scroll.
  */
 class TerminalGestureController(
     private val context: Context,
@@ -33,39 +35,53 @@ class TerminalGestureController(
     private val getStickyMods: () -> Int,
     private val onShowKeyboard: () -> Unit,
     private val onOpenDrawer: () -> Unit,
+    private val onDrawerDragDelta: (totalDxPx: Float) -> Unit = {},
+    private val onDrawerDragFinished: (shouldOpen: Boolean) -> Unit = {},
     private val onRefreshFrame: (forceFull: Boolean) -> Unit,
     private val onScrolledOffChanged: (Boolean) -> Unit,
 ) {
     var isScaling: Boolean = false
         private set
 
-    private var edgeStartX = 0f
-    private var edgeStartY = 0f
-    private var trackingLeftEdge = false
-    private var edgeTriggered = false
+    private var downX = 0f; private var downY = 0f
+    private var lastTouchX = 0f; private var lastTouchY = 0f
+    private var grabOffsetX = 0f; private var grabOffsetY = 0f
+    private var longPressPendingDrag = false
+    private var trackingLeftZone = false; private var drawerDragging = false
+    private var velocityTracker: VelocityTracker? = null
     private var scrollAccumY = 0f
     private val flingScroller = OverScroller(context)
-    private var lastFlingY = 0
+    private var lastFlingY = 0; private var edgeScrollDir = 0
+
+    private val edgeScrollRunnable = object : Runnable {
+        override fun run() {
+            val s = getSession()
+            if (edgeScrollDir == 0 || selection.activeHandle == SelectionHandleHit.NONE || s == null) {
+                edgeScrollDir = 0; return
+            }
+            s.scrollDelta(edgeScrollDir)
+            getSnapshot()?.let { onScrolledOffChanged(it.isScrolledOffBottom) }
+            val (adjX, adjY) = adjustedDragPoint(lastTouchX, lastTouchY)
+            val (col, row) = toCell(adjX, adjY)
+            selection.updateDrag(s, col, row, adjX, adjY, view.height)
+            onRefreshFrame(true)
+            view.postDelayed(this, 85L)
+        }
+    }
 
     private val scaleDetector = ScaleGestureDetector(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                isScaling = true
-                scrollAccumY = 0f
-                flingScroller.forceFinished(true)
+                isScaling = true; scrollAccumY = 0f; stopEdgeAutoScroll(); flingScroller.forceFinished(true)
                 return true
             }
-
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 setFontSizeSp((getFontSizeSp() * detector.scaleFactor).coerceIn(10f, 20f), true)
                 return true
             }
-
             override fun onScaleEnd(detector: ScaleGestureDetector) {
-                isScaling = false
-                scrollAccumY = 0f
-                onScaleEnded()
+                isScaling = false; scrollAccumY = 0f; onScaleEnded()
             }
         },
     )
@@ -74,15 +90,12 @@ class TerminalGestureController(
         context,
         object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean {
-                flingScroller.forceFinished(true)
-                return true
+                flingScroller.forceFinished(true); return true
             }
 
             override fun onSingleTapUp(e: MotionEvent): Boolean {
                 if (selection.isActive) {
-                    selection.clear(getSession())
-                    onRefreshFrame(true)
-                    return true
+                    selection.clear(getSession()); onRefreshFrame(true); return true
                 }
                 val s = getSession() ?: return true
                 val snap = getSnapshot()
@@ -97,20 +110,19 @@ class TerminalGestureController(
             }
 
             override fun onLongPress(e: MotionEvent) {
+                if (drawerDragging || isScaling) return
                 val s = getSession() ?: return
                 val (col, row) = toCell(e.x, e.y)
-                selection.startLongPress(s, col, row, e.x, e.y, view.height)
-                onRefreshFrame(true)
+                if (selection.startLongPress(s, col, row, e.x, e.y, view.height)) {
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    longPressPendingDrag = true; grabOffsetX = 0f; grabOffsetY = 0f
+                    onRefreshFrame(true)
+                }
             }
 
             override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
+                if (drawerDragging || selection.isActive) return true
                 val s = getSession() ?: return false
-                if (selection.isActive) {
-                    val (col, row) = toCell(e2.x, e2.y)
-                    selection.updateDrag(s, col, row, e2.x, e2.y, view.height)
-                    onRefreshFrame(true)
-                    return true
-                }
                 val (_, cellH) = getCellSize()
                 scrollAccumY += distanceY
                 val stepPx = max(1f, cellH)
@@ -123,7 +135,7 @@ class TerminalGestureController(
             }
 
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
-                if (selection.isActive || isScaling) return false
+                if (selection.isActive || isScaling || drawerDragging) return false
                 val snap = getSnapshot() ?: return false
                 if (snap.isAltScreen || snap.isMouseTracking) return false
                 lastFlingY = 0
@@ -136,11 +148,7 @@ class TerminalGestureController(
 
     fun computeScrollStep(): Boolean {
         if (!flingScroller.computeScrollOffset()) return false
-        val s = getSession()
-        if (s == null) {
-            flingScroller.forceFinished(true)
-            return false
-        }
+        val s = getSession() ?: run { flingScroller.forceFinished(true); return false }
         val curY = flingScroller.currY
         val dy = (curY - lastFlingY).toFloat()
         lastFlingY = curY
@@ -151,52 +159,71 @@ class TerminalGestureController(
         if (lines != 0) {
             scrollAccumY -= lines * stepPx
             s.scrollDelta(lines)
-            val snap = getSnapshot()
-            if (snap != null) onScrolledOffChanged(snap.isScrolledOffBottom)
+            getSnapshot()?.let { onScrolledOffChanged(it.isScrolledOffBottom) }
         }
         return true
     }
 
     fun onTouchEvent(event: MotionEvent, superTouch: (MotionEvent) -> Boolean): Boolean {
         val dp = context.resources.displayMetrics.density
+        lastTouchX = event.x; lastTouchY = event.y
+
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                edgeStartX = event.x
-                edgeStartY = event.y
-                edgeTriggered = false
+                downX = event.x; downY = event.y
+                longPressPendingDrag = false; drawerDragging = false
+                stopEdgeAutoScroll()
                 if (selection.anchor.hasSelection) {
-                    val hit = TerminalSelectionController.hitTestHandle(
-                        touchX = event.x,
-                        touchY = event.y,
-                        anchor = selection.anchor,
-                        hitRadiusPx = 36f * dp,
-                        dpScale = dp,
-                    )
+                    val hit = TerminalSelectionController.hitTestHandle(event.x, event.y, selection.anchor, 40f * dp, dp)
                     if (hit != SelectionHandleHit.NONE) {
+                        val a = selection.anchor
+                        val edgeX = if (hit == SelectionHandleHit.START) a.startX else a.endX
+                        val midY = (if (hit == SelectionHandleHit.START) a.startY else a.endY) + a.lineHeight * 0.5f
+                        grabOffsetX = (event.x - edgeX).coerceIn(-16f * dp, 16f * dp)
+                        grabOffsetY = (event.y - midY).coerceIn(0f, a.lineHeight * 1.6f + 16f * dp)
                         selection.beginHandleDrag(hit)
                         view.parent?.requestDisallowInterceptTouchEvent(true)
+                        onRefreshFrame(true)
                         return true
                     }
                 }
-                trackingLeftEdge = event.pointerCount == 1 && event.x < 24f * dp
-                if (!trackingLeftEdge) view.parent?.requestDisallowInterceptTouchEvent(true)
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                trackingLeftEdge = false
+                val snap = getSnapshot()
+                trackingLeftZone = event.pointerCount == 1 && !selection.isActive &&
+                    snap?.isMouseTracking != true && event.x <= max(64f * dp, view.width * 0.48f)
+                if (trackingLeftZone) {
+                    velocityTracker?.recycle()
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
+                }
                 view.parent?.requestDisallowInterceptTouchEvent(true)
             }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (drawerDragging) finishDrawerDrag(cancelled = true, dp = dp)
+                trackingLeftZone = false; longPressPendingDrag = false
+                view.parent?.requestDisallowInterceptTouchEvent(true)
+            }
+        }
+
+        if (longPressPendingDrag && event.actionMasked == MotionEvent.ACTION_MOVE &&
+            hypot(event.x - downX, event.y - downY) > 6f * dp
+        ) {
+            longPressPendingDrag = false; grabOffsetX = 0f; grabOffsetY = 0f
+            selection.beginHandleDrag(SelectionHandleHit.END)
         }
 
         if (selection.activeHandle != SelectionHandleHit.NONE) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_MOVE -> {
-                    val (col, row) = toCell(event.x, event.y)
-                    selection.updateDrag(getSession(), col, row, event.x, event.y, view.height)
+                    val (adjX, adjY) = adjustedDragPoint(event.x, event.y)
+                    val (col, row) = toCell(adjX, adjY)
+                    selection.updateDrag(getSession(), col, row, adjX, adjY, view.height)
+                    updateEdgeAutoScroll(event.y, dp)
                     onRefreshFrame(true)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val (col, row) = toCell(event.x, event.y)
-                    selection.endDrag(getSession(), col, row, event.x, event.y, view.height)
+                    stopEdgeAutoScroll(); longPressPendingDrag = false
+                    val (adjX, adjY) = adjustedDragPoint(event.x, event.y)
+                    val (col, row) = toCell(adjX, adjY)
+                    selection.endDrag(getSession(), col, row, adjX, adjY, view.height)
                     onRefreshFrame(true)
                 }
             }
@@ -205,35 +232,42 @@ class TerminalGestureController(
 
         scaleDetector.onTouchEvent(event)
         if (isScaling || scaleDetector.isInProgress) {
-            trackingLeftEdge = false
+            if (drawerDragging) finishDrawerDrag(cancelled = true, dp = dp)
+            trackingLeftZone = false
             return true
         }
 
         when (event.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
-                if (trackingLeftEdge && !edgeTriggered && event.pointerCount == 1) {
-                    val dx = event.x - edgeStartX
-                    val dy = event.y - edgeStartY
-                    val trigger = 36f * dp
-                    if (dx > trigger && abs(dx) > abs(dy) * 1.5f) {
-                        edgeTriggered = true
-                        trackingLeftEdge = false
-                        onOpenDrawer()
+                if (trackingLeftZone || drawerDragging) {
+                    velocityTracker?.addMovement(event)
+                    val dx = event.x - downX; val dy = event.y - downY
+                    if (!drawerDragging && event.pointerCount == 1) {
+                        val slop = if (downX < 48f * dp) 10f * dp else 14f * dp
+                        if (dx > slop && dx > abs(dy) * 1.4f) {
+                            drawerDragging = true; trackingLeftZone = false
+                            cancelGestureDetectorLongPress()
+                        } else if (abs(dy) > 12f * dp && abs(dy) >= abs(dx)) {
+                            trackingLeftZone = false
+                        }
+                    }
+                    if (drawerDragging) {
+                        onDrawerDragDelta(max(0f, dx))
                         return true
                     }
-                    if (abs(dy) > trigger && abs(dy) > abs(dx)) trackingLeftEdge = false
                 }
-                if (edgeTriggered) return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (edgeTriggered) {
-                    edgeTriggered = false; trackingLeftEdge = false; scrollAccumY = 0f
+                longPressPendingDrag = false; stopEdgeAutoScroll()
+                if (drawerDragging) {
+                    velocityTracker?.addMovement(event)
+                    finishDrawerDrag(cancelled = event.actionMasked == MotionEvent.ACTION_CANCEL, dp = dp)
                     return true
                 }
-                trackingLeftEdge = false
+                trackingLeftZone = false; velocityTracker?.recycle(); velocityTracker = null
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
                     scrollAccumY = 0f
-                    if (selection.isActive) {
+                    if (selection.isActive && selection.anchor.isDragging) {
                         val (col, row) = toCell(event.x, event.y)
                         selection.endDrag(getSession(), col, row, event.x, event.y, view.height)
                         onRefreshFrame(true)
@@ -243,6 +277,42 @@ class TerminalGestureController(
         }
         return gestureDetector.onTouchEvent(event) || superTouch(event)
     }
+
+    private fun adjustedDragPoint(x: Float, y: Float): Pair<Float, Float> =
+        (x - grabOffsetX).coerceIn(0f, max(1f, view.width.toFloat())) to
+            (y - grabOffsetY).coerceIn(0f, max(1f, view.height.toFloat()))
+
+    private fun finishDrawerDrag(cancelled: Boolean, dp: Float) {
+        val vt = velocityTracker
+        vt?.computeCurrentVelocity(1000)
+        val vx = vt?.xVelocity ?: 0f
+        vt?.recycle(); velocityTracker = null
+        val totalDx = lastTouchX - downX
+        drawerDragging = false; trackingLeftZone = false; scrollAccumY = 0f
+        val shouldOpen = !cancelled && (totalDx > 52f * dp || (totalDx > 18f * dp && vx > 320f * dp))
+        if (shouldOpen) onOpenDrawer()
+        onDrawerDragFinished(shouldOpen)
+    }
+
+    private fun cancelGestureDetectorLongPress() {
+        val cancel = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        gestureDetector.onTouchEvent(cancel)
+        cancel.recycle()
+    }
+
+    private fun updateEdgeAutoScroll(rawY: Float, dp: Float) {
+        val dir = when {
+            rawY < 20f * dp && rawY < downY - 10f * dp -> -1
+            rawY > view.height - 20f * dp && rawY > downY + 10f * dp -> 1
+            else -> 0
+        }
+        if (dir == edgeScrollDir) return
+        edgeScrollDir = dir
+        view.removeCallbacks(edgeScrollRunnable)
+        if (dir != 0) view.postDelayed(edgeScrollRunnable, 85L)
+    }
+
+    private fun stopEdgeAutoScroll() { edgeScrollDir = 0; view.removeCallbacks(edgeScrollRunnable) }
 
     fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
@@ -261,16 +331,13 @@ class TerminalGestureController(
         val snap = getSnapshot()
         if (snap != null && snap.isMouseTracking) {
             val btn = if (lines > 0) GhosttyNative.MOUSE_BUTTON_FIVE else GhosttyNative.MOUSE_BUTTON_FOUR
-            repeat(abs(lines)) {
-                s.sendMouse(GhosttyNative.MOUSE_ACTION_PRESS, btn, 0, x, y, view.width, view.height)
-            }
+            repeat(abs(lines)) { s.sendMouse(GhosttyNative.MOUSE_ACTION_PRESS, btn, 0, x, y, view.width, view.height) }
         } else if (snap != null && snap.isAltScreen) {
             val key = if (lines > 0) GhosttyNative.KEY_ARROW_DOWN else GhosttyNative.KEY_ARROW_UP
             repeat(abs(lines)) { s.sendKey(GhosttyNative.KEY_ACTION_PRESS, key, 0) }
         } else {
             s.scrollDelta(lines)
-            val updated = getSnapshot()
-            if (updated != null) onScrolledOffChanged(updated.isScrolledOffBottom)
+            getSnapshot()?.let { onScrolledOffChanged(it.isScrolledOffBottom) }
         }
     }
 

@@ -1,16 +1,24 @@
 package com.marks.terminal.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -19,9 +27,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerState
-import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -32,17 +41,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.marks.terminal.state.TerminalAppState
 import com.marks.terminal.ui.terminal.GhosttyTerminalView
 import kotlinx.coroutines.launch
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Pure zero-top-bar terminal Compose shell assembling drawer, canvas, transient search bar,
- * transient scroll-to-bottom FAB, selection popup, ExtraKeysBar, Settings & Container sheets.
+ * Pure zero-top-bar terminal Compose shell assembling real-time finger-following session drawer,
+ * canvas, transient search bar, scroll-to-bottom FAB, selection popup, ExtraKeysBar, and sheets.
  */
 @Composable
 fun TerminalScreen(
@@ -50,6 +63,22 @@ fun TerminalScreen(
     drawerState: DrawerState,
 ) {
     val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val drawerAnim = remember { Animatable(if (drawerState.isOpen) 1f else 0f) }
+
+    LaunchedEffect(drawerState.currentValue) {
+        val target = if (drawerState.isOpen) 1f else 0f
+        if (target == 1f) state.refreshDrawerForegroundInfo()
+        drawerAnim.animateTo(target, spring(dampingRatio = 0.86f, stiffness = 480f))
+    }
+
+    fun setDrawerOpen(open: Boolean) {
+        if (open) state.refreshDrawerForegroundInfo()
+        scope.launch {
+            launch { drawerAnim.animateTo(if (open) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 480f)) }
+            runCatching { drawerState.snapTo(if (open) DrawerValue.Open else DrawerValue.Closed) }
+        }
+    }
 
     if (!state.isReady) {
         BootScreen(
@@ -60,35 +89,31 @@ fun TerminalScreen(
         return
     }
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        gesturesEnabled = drawerState.isOpen,
-        scrimColor = Color(0x99000000),
-        drawerContent = {
-            SessionDrawerContent(
-                sessions = state.sessionItems,
-                activeSessionId = state.activeSessionId,
-                onSelectSession = { id ->
-                    state.selectSession(id)
-                    scope.launch { drawerState.close() }
-                },
-                onNewSession = {
-                    state.createSession()
-                    scope.launch { drawerState.close() }
-                },
-                onRenameSession = { id, name -> state.renameSession(id, name) },
-                onKillSession = { id -> state.killSession(id) },
-                onOpenSettings = {
-                    scope.launch { drawerState.close() }
-                    state.openSettings()
-                },
-            )
-        },
+    val drawerOpenOrDragging = drawerAnim.value > 0.01f
+    BackHandler(
+        enabled = drawerOpenOrDragging || state.showSettings || state.showContainerManage ||
+            state.searchActive || state.selectionAnchor.hasSelection,
+    ) {
+        when {
+            state.showContainerManage || state.showSettings -> state.closeOverlays()
+            drawerOpenOrDragging -> setDrawerOpen(false)
+            state.searchActive -> state.closeSearch()
+            state.selectionAnchor.hasSelection -> state.clearSelection()
+        }
+    }
+
+    var rootW by remember { mutableIntStateOf(with(density) { 394.dp.roundToPx() }) }
+    val drawerWidthPx = min(rootW * 0.74f, with(density) { 284.dp.toPx() }).coerceAtLeast(1f)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF000000))
+            .onSizeChanged { rootW = it.width },
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF000000))
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding(),
@@ -97,19 +122,12 @@ fun TerminalScreen(
                 var termW by remember { mutableIntStateOf(0) }
                 var termH by remember { mutableIntStateOf(0) }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                ) {
+                Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(horizontal = 6.dp, vertical = 4.dp)
-                            .onSizeChanged {
-                                termW = it.width
-                                termH = it.height
-                            },
+                            .onSizeChanged { termW = it.width; termH = it.height },
                     ) {
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
@@ -117,9 +135,12 @@ fun TerminalScreen(
                                 GhosttyTerminalView(ctx).apply {
                                     state.bindTerminalView(this)
                                     setFontSizeSp(state.fontSizeSp)
-                                    onRequestOpenDrawer = {
-                                        state.refreshDrawerForegroundInfo()
-                                        scope.launch { drawerState.open() }
+                                    onRequestOpenDrawer = { setDrawerOpen(true) }
+                                    onDrawerDragDelta = { dx ->
+                                        scope.launch { drawerAnim.snapTo((dx / drawerWidthPx).coerceIn(0f, 1f)) }
+                                    }
+                                    onDrawerDragFinished = { shouldOpen ->
+                                        setDrawerOpen(shouldOpen || drawerAnim.value > 0.28f)
                                     }
                                     onFontSizeChanged = { sp -> state.updateFontSize(sp) }
                                     onStickyModifiersChanged = { c, a -> state.updateStickyModifiers(c, a) }
@@ -199,10 +220,7 @@ fun TerminalScreen(
                 SettingsSheet(
                     fontSizeSp = state.fontSizeSp,
                     onAdjustFontSize = { delta -> state.adjustFontSize(delta) },
-                    onToggleKeyboard = {
-                        state.closeOverlays()
-                        state.toggleSoftKeyboard()
-                    },
+                    onToggleKeyboard = { state.closeOverlays(); state.toggleSoftKeyboard() },
                     onOpenContainerManage = { state.openContainerManage() },
                     onDismiss = { state.closeOverlays() },
                     modifier = Modifier.align(Alignment.BottomCenter),
@@ -236,21 +254,57 @@ fun TerminalScreen(
                 }
             }
         }
+
+        val closeDragState = rememberDraggableState { deltaPx ->
+            scope.launch { drawerAnim.snapTo((drawerAnim.value + deltaPx / drawerWidthPx).coerceIn(0f, 1f)) }
+        }
+
+        if (drawerAnim.value > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.60f * drawerAnim.value))
+                    .draggable(
+                        state = closeDragState,
+                        orientation = Orientation.Horizontal,
+                        onDragStopped = { vel -> setDrawerOpen(drawerAnim.value > 0.65f && vel > -600f) },
+                    )
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() },
+                    ) { setDrawerOpen(false) },
+            )
+        }
+
+        if (drawerAnim.value > 0.001f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .offset { IntOffset(((drawerAnim.value - 1f) * drawerWidthPx).roundToInt(), 0) }
+                    .draggable(
+                        state = closeDragState,
+                        orientation = Orientation.Horizontal,
+                        onDragStopped = { vel -> setDrawerOpen(drawerAnim.value > 0.65f && vel > -600f) },
+                    ),
+            ) {
+                SessionDrawerContent(
+                    sessions = state.sessionItems,
+                    activeSessionId = state.activeSessionId,
+                    onSelectSession = { id -> state.selectSession(id); setDrawerOpen(false) },
+                    onNewSession = { state.createSession(); setDrawerOpen(false) },
+                    onRenameSession = { id, name -> state.renameSession(id, name) },
+                    onKillSession = { id -> state.killSession(id) },
+                    onOpenSettings = { setDrawerOpen(false); state.openSettings() },
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun BootScreen(
-    status: String,
-    error: String?,
-    onRetry: () -> Unit,
-) {
+private fun BootScreen(status: String, error: String?, onRetry: () -> Unit) {
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF000000))
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+        modifier = Modifier.fillMaxSize().background(Color(0xFF000000)).statusBarsPadding().navigationBarsPadding(),
         contentAlignment = Alignment.Center,
     ) {
         Column(

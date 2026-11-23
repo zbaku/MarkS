@@ -5,6 +5,7 @@ import com.marks.terminal.vt.GhosttySession
 import com.marks.terminal.vt.TerminalSnapshot
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 
 data class SelectionAnchorRect(
     val startX: Float = 0f,
@@ -14,6 +15,11 @@ data class SelectionAnchorRect(
     val lineHeight: Float = 0f,
     val isDragging: Boolean = false,
     val hasSelection: Boolean = false,
+    val startCol: Int = 0,
+    val startRow: Int = 0,
+    val endCol: Int = 0,
+    val endRow: Int = 0,
+    val activeHandle: SelectionHandleHit = SelectionHandleHit.NONE,
 )
 
 enum class SelectionHandleHit {
@@ -33,8 +39,8 @@ object TerminalUrlDetector {
 }
 
 /**
- * Coordinates terminal selection state, waterdrop handle hit-testing (36dp radius),
- * and SelectionAnchorRect computation for floating popup placement.
+ * Coordinates terminal selection state, Style B geometric teardrop hit-testing,
+ * independent dual-handle dragging with endpoint crossing, and SelectionAnchorRect computation.
  */
 class TerminalSelectionController(
     private val onAnchorChanged: (SelectionAnchorRect) -> Unit = {},
@@ -75,6 +81,11 @@ class TerminalSelectionController(
             lineHeight = cellH,
             isDragging = false,
             hasSelection = true,
+            startCol = c0,
+            startRow = targetRow,
+            endCol = max(c0, c1 - 1),
+            endRow = targetRow,
+            activeHandle = SelectionHandleHit.NONE,
         )
         debugPreviewAnchor = preview
         anchor = preview
@@ -91,6 +102,8 @@ class TerminalSelectionController(
     ): Boolean {
         val s = session ?: return false
         debugPreviewAnchor = null
+        activeHandle = SelectionHandleHit.NONE
+        if (s.selectWordAt(col, row)) return true
         val ok = s.selectionGesture(GhosttyNative.SEL_PRESS, col, row, xPx, yPx, viewH) ||
             s.selectionGesture(GhosttyNative.SEL_DEEP_PRESS, col, row, xPx, yPx, viewH)
         s.selectionGesture(GhosttyNative.SEL_DEEP_PRESS, col, row, xPx, yPx, viewH)
@@ -100,7 +113,7 @@ class TerminalSelectionController(
     fun beginHandleDrag(hit: SelectionHandleHit) {
         activeHandle = hit
         if (hit != SelectionHandleHit.NONE && anchor.hasSelection) {
-            anchor = anchor.copy(isDragging = true)
+            anchor = anchor.copy(isDragging = true, activeHandle = hit)
             onAnchorChanged(anchor)
         }
     }
@@ -113,12 +126,62 @@ class TerminalSelectionController(
         yPx: Float,
         viewH: Int,
     ) {
-        val s = session ?: return
-        if (!anchor.isDragging) {
-            anchor = anchor.copy(isDragging = true)
+        if (activeHandle == SelectionHandleHit.NONE) {
+            activeHandle = SelectionHandleHit.END
+        }
+        val preview = debugPreviewAnchor
+        if (preview != null || session == null) {
+            updateLocalPreviewDrag(col, row)
+            return
+        }
+        val moveStart = activeHandle == SelectionHandleHit.START
+        when (session.moveSelectionHandle(moveStart, col, row)) {
+            1 -> activeHandle = SelectionHandleHit.START
+            2 -> activeHandle = SelectionHandleHit.END
+            else -> session.selectionGesture(GhosttyNative.SEL_DRAG, col, row, xPx, yPx, viewH)
+        }
+        if (!anchor.isDragging || anchor.activeHandle != activeHandle) {
+            anchor = anchor.copy(isDragging = true, activeHandle = activeHandle)
             onAnchorChanged(anchor)
         }
-        s.selectionGesture(GhosttyNative.SEL_DRAG, col, row, xPx, yPx, viewH)
+    }
+
+    private fun updateLocalPreviewDrag(col: Int, row: Int) {
+        if (!anchor.hasSelection) return
+        val cw = if (anchor.endCol >= anchor.startCol && anchor.endX > anchor.startX && anchor.startRow == anchor.endRow) {
+            (anchor.endX - anchor.startX) / max(1, anchor.endCol - anchor.startCol + 1)
+        } else 10f
+        val ch = max(1f, anchor.lineHeight)
+        var sRow = anchor.startRow
+        var sCol = anchor.startCol
+        var eRow = anchor.endRow
+        var eCol = anchor.endCol
+        if (activeHandle == SelectionHandleHit.START) {
+            sRow = row; sCol = col
+        } else {
+            eRow = row; eCol = col
+        }
+        if (sRow > eRow || (sRow == eRow && sCol > eCol)) {
+            val tr = sRow; val tc = sCol
+            sRow = eRow; sCol = eCol
+            eRow = tr; eCol = tc
+            activeHandle = if (activeHandle == SelectionHandleHit.START) SelectionHandleHit.END else SelectionHandleHit.START
+        }
+        val updated = anchor.copy(
+            startX = sCol * cw,
+            startY = sRow * ch,
+            endX = (eCol + 1) * cw,
+            endY = eRow * ch,
+            startCol = sCol,
+            startRow = sRow,
+            endCol = eCol,
+            endRow = eRow,
+            isDragging = true,
+            activeHandle = activeHandle,
+        )
+        if (debugPreviewAnchor != null) debugPreviewAnchor = updated
+        anchor = updated
+        onAnchorChanged(anchor)
     }
 
     fun endDrag(
@@ -129,23 +192,29 @@ class TerminalSelectionController(
         yPx: Float,
         viewH: Int,
     ) {
+        val wasDragging = anchor.isDragging || activeHandle != SelectionHandleHit.NONE
         activeHandle = SelectionHandleHit.NONE
-        session?.selectionGesture(GhosttyNative.SEL_RELEASE, col, row, xPx, yPx, viewH)
-        if (anchor.isDragging) {
-            anchor = anchor.copy(isDragging = false)
+        if (wasDragging) {
+            val updated = anchor.copy(isDragging = false, activeHandle = SelectionHandleHit.NONE)
+            if (debugPreviewAnchor != null) debugPreviewAnchor = updated
+            anchor = updated
             onAnchorChanged(anchor)
         }
     }
 
     fun refreshAnchor(snapshot: TerminalSnapshot?, cellW: Float, cellH: Float) {
+        val dragging = activeHandle != SelectionHandleHit.NONE
         val preview = debugPreviewAnchor
         if (preview != null) {
-            anchor = preview
-            onAnchorChanged(anchor)
+            val next = preview.copy(isDragging = dragging, activeHandle = activeHandle)
+            if (next != anchor) {
+                anchor = next
+                onAnchorChanged(anchor)
+            }
             return
         }
         val computed = computeSelectionBounds(snapshot, cellW, cellH)
-            .copy(isDragging = activeHandle != SelectionHandleHit.NONE)
+            .copy(isDragging = dragging, activeHandle = if (dragging) activeHandle else SelectionHandleHit.NONE)
         if (computed != anchor) {
             anchor = computed
             onAnchorChanged(anchor)
@@ -162,6 +231,8 @@ class TerminalSelectionController(
     ) {
         val s = session ?: return
         debugPreviewAnchor = null
+        activeHandle = SelectionHandleHit.NONE
+        if (s.selectAll()) return
         val maxCol = max(0, cols - 1)
         val maxRow = max(0, rows - 1)
         s.selectionGesture(GhosttyNative.SEL_PRESS, 0, 0, 0f, 0f, viewH)
@@ -175,7 +246,7 @@ class TerminalSelectionController(
         debugPreviewAnchor = null
         activeHandle = SelectionHandleHit.NONE
         session?.clearSelection()
-        if (anchor.hasSelection) {
+        if (anchor.hasSelection || anchor.isDragging) {
             anchor = SelectionAnchorRect()
             onAnchorChanged(anchor)
         }
@@ -183,16 +254,18 @@ class TerminalSelectionController(
 
     private fun findPreviewRow(snapshot: TerminalSnapshot?, rows: Int): Int {
         if (snapshot != null) {
-            for (r in minOf(4, snapshot.rows - 1) downTo 0) {
+            for (r in min(4, snapshot.rows - 1) downTo 0) {
                 for (c in 0 until snapshot.cols) {
                     if (snapshot.cellCodepointOrPool(r, c) > 0x20) return r
                 }
             }
         }
-        return minOf(2, max(0, rows - 1))
+        return min(2, max(0, rows - 1))
     }
 
     companion object {
+        private const val TEARDROP_RADIUS_DP = 6.5f
+
         fun computeSelectionBounds(
             snapshot: TerminalSnapshot?,
             cellW: Float,
@@ -203,6 +276,7 @@ class TerminalSelectionController(
             var firstRow = 0
             var firstCol = 0
             var lastRow = 0
+            var lastCol = 0
             var lastEndX = 0f
 
             for (r in 0 until snapshot.rows) {
@@ -219,6 +293,7 @@ class TerminalSelectionController(
                         firstCol = c
                     }
                     lastRow = r
+                    lastCol = (c + spanCols - 1).coerceAtMost(max(0, snapshot.cols - 1))
                     lastEndX = if (newRow) cellRightX else max(lastEndX, cellRightX)
                 }
             }
@@ -231,6 +306,11 @@ class TerminalSelectionController(
                 lineHeight = cellH,
                 isDragging = false,
                 hasSelection = true,
+                startCol = firstCol,
+                startRow = firstRow,
+                endCol = lastCol,
+                endRow = lastRow,
+                activeHandle = SelectionHandleHit.NONE,
             )
         }
 
@@ -242,10 +322,11 @@ class TerminalSelectionController(
             dpScale: Float = hitRadiusPx / 36f,
         ): SelectionHandleHit {
             if (!anchor.hasSelection) return SelectionHandleHit.NONE
-            val startCenterX = anchor.startX - 5f * dpScale
-            val startCenterY = anchor.startY + anchor.lineHeight + 8f * dpScale
-            val endCenterX = anchor.endX + 5f * dpScale
-            val endCenterY = anchor.endY + anchor.lineHeight + 8f * dpScale
+            val r = TEARDROP_RADIUS_DP * dpScale
+            val startCenterX = anchor.startX - r
+            val startCenterY = anchor.startY + anchor.lineHeight + r
+            val endCenterX = anchor.endX + r
+            val endCenterY = anchor.endY + anchor.lineHeight + r
             val distStart = hypot(touchX - startCenterX, touchY - startCenterY)
             val distEnd = hypot(touchX - endCenterX, touchY - endCenterY)
             return when {

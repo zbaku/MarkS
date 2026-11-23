@@ -40,6 +40,8 @@ class GhosttyTerminalView @JvmOverloads constructor(
     var onTerminalResize: ((cols: Int, rows: Int, cellW: Int, cellH: Int) -> Unit)? = null
     var onStickyModifiersChanged: ((ctrl: Boolean, alt: Boolean) -> Unit)? = null
     var onRequestOpenDrawer: (() -> Unit)? = null
+    var onDrawerDragDelta: ((totalDxPx: Float) -> Unit)? = null
+    var onDrawerDragFinished: ((shouldOpen: Boolean) -> Unit)? = null
     var onFontSizeChanged: ((Float) -> Unit)? = null
     var onSelectionChanged: ((SelectionAnchorRect) -> Unit)? = null
     var onScrolledOffBottomChanged: ((Boolean) -> Unit)? = null
@@ -118,6 +120,8 @@ class GhosttyTerminalView @JvmOverloads constructor(
         getStickyMods = { imeBridge.translator.currentMods() },
         onShowKeyboard = { imeBridge.showSoftKeyboard() },
         onOpenDrawer = { onRequestOpenDrawer?.invoke() },
+        onDrawerDragDelta = { dx -> onDrawerDragDelta?.invoke(dx) },
+        onDrawerDragFinished = { open -> onDrawerDragFinished?.invoke(open) },
         onRefreshFrame = { force -> refreshFrame(force) },
         onScrolledOffChanged = { off -> notifyScrolledOffIfChanged(off) },
     )
@@ -239,8 +243,12 @@ class GhosttyTerminalView @JvmOverloads constructor(
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
-        val exclW = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 32f, resources.displayMetrics).toInt()
-        exclusionRects[0].set(0, 0, exclW, ((bottom - top) * 0.6f).toInt())
+        val h = bottom - top
+        val dp = resources.displayMetrics.density
+        val exclW = (32f * dp).roundToInt()
+        val exclH = (196f * dp).roundToInt().coerceAtMost(max(1, h))
+        val exclTop = ((h * 0.53f) - exclH * 0.5f).roundToInt().coerceIn(0, max(0, h - exclH))
+        exclusionRects[0].set(0, exclTop, exclW, exclTop + exclH)
         systemGestureExclusionRects = exclusionRects
     }
 

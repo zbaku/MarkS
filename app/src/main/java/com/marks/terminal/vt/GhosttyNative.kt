@@ -213,6 +213,9 @@ object GhosttyNative {
 
     @JvmStatic external fun nativeGetSelectedText(handle: Long): String?
     @JvmStatic external fun nativeClearSelection(handle: Long)
+    @JvmStatic external fun nativeSelectWordAt(handle: Long, col: Int, row: Int): Boolean
+    @JvmStatic external fun nativeMoveSelectionHandle(handle: Long, moveStart: Boolean, col: Int, row: Int): Int
+    @JvmStatic external fun nativeSelectAll(handle: Long): Boolean
     @JvmStatic external fun nativeIsRenderHeld(handle: Long): Boolean
 
     @JvmStatic external fun nativeSearchStart(handle: Long, query: String?, caseSensitive: Boolean): Boolean

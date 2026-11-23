@@ -213,6 +213,15 @@ class GhosttySession(
     fun selectionGesture(eventType: Int, col: Int, row: Int, xPx: Float, yPx: Float, screenH: Int): Boolean =
         handle != 0L && !closed.get() && GhosttyNative.nativeSelectionGesture(handle, eventType, col, row, xPx, yPx, screenH)
 
+    fun selectWordAt(col: Int, row: Int): Boolean =
+        handle != 0L && !closed.get() && GhosttyNative.nativeSelectWordAt(handle, col, row)
+
+    fun moveSelectionHandle(moveStart: Boolean, col: Int, row: Int): Int =
+        if (handle != 0L && !closed.get()) GhosttyNative.nativeMoveSelectionHandle(handle, moveStart, col, row) else 0
+
+    fun selectAll(): Boolean =
+        handle != 0L && !closed.get() && GhosttyNative.nativeSelectAll(handle)
+
     fun getSelectedText(): String? =
         if (handle != 0L && !closed.get()) GhosttyNative.nativeGetSelectedText(handle) else null
 

@@ -25,8 +25,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -64,14 +69,14 @@ fun computeSelectionPopupLayout(
             .coerceAtMost(max(marginPx, containerH - popupH - marginPx))
         placeBelow = true
     }
-    val arrowPad = minOf(popupW * 0.5f, max(12f, gapAbovePx * 1.5f))
+    val arrowPad = minOf(popupW * 0.5f, max(14f, gapAbovePx * 1.4f))
     val arrowX = (cx - left).coerceIn(arrowPad, max(arrowPad, popupW - arrowPad))
     return SelectionPopupPlacement(x = left, y = top, arrowX = arrowX, placeBelow = placeBelow)
 }
 
 /**
  * Floating selection bar (复制 | 粘贴 | 更多 -> 全选 / 清屏 / 重置终端 / 搜索)
- * that tracks SelectionAnchorRect, flips above/below near top, and hides during handle drag.
+ * with seamless border caret, generous teardrop clearance, and automatic hide during drag.
  */
 @Composable
 fun SelectionPopup(
@@ -89,8 +94,8 @@ fun SelectionPopup(
 
     val density = LocalDensity.current
     var showMore by remember(anchor.startX, anchor.startY) { mutableStateOf(false) }
-    var popupW by remember { mutableIntStateOf(with(density) { 186.dp.roundToPx() }) }
-    var popupH by remember { mutableIntStateOf(with(density) { 36.dp.roundToPx() }) }
+    var popupW by remember { mutableIntStateOf(with(density) { 190.dp.roundToPx() }) }
+    var popupH by remember { mutableIntStateOf(with(density) { 38.dp.roundToPx() }) }
 
     val layout = with(density) {
         computeSelectionPopupLayout(
@@ -100,14 +105,14 @@ fun SelectionPopup(
             popupW = popupW.toFloat(),
             popupH = popupH.toFloat(),
             marginPx = 8.dp.toPx(),
-            gapAbovePx = 10.dp.toPx(),
-            gapBelowPx = 20.dp.toPx(),
+            gapAbovePx = 12.dp.toPx(),
+            gapBelowPx = 24.dp.toPx(),
         )
     }
 
-    val pillShape = RoundedCornerShape(10.dp)
-    val popBg = Color(0xFF20232B)
-    val popBorder = Color(0x1CFFFFFF)
+    val pillShape = RoundedCornerShape(11.dp)
+    val popBg = Color(0xFF1C1F27)
+    val popBorder = Color(0x24FFFFFF)
 
     Box(
         modifier = Modifier
@@ -122,11 +127,12 @@ fun SelectionPopup(
         ) {
             Row(
                 modifier = Modifier
-                    .height(36.dp)
+                    .height(38.dp)
+                    .shadow(14.dp, pillShape, clip = false)
                     .clip(pillShape)
                     .background(popBg)
                     .border(1.dp, popBorder, pillShape)
-                    .padding(horizontal = 3.dp),
+                    .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 PopupActionButton("复制", primary = true) { showMore = false; onCopy() }
@@ -136,37 +142,55 @@ fun SelectionPopup(
                 PopupActionButton("更多", primary = false) { showMore = !showMore }
             }
 
-            // Pointer arrow centered at layout.arrowX
-            val arrowHalfW = with(density) { 5.dp.roundToPx() }
-            val arrowYOffset = if (layout.placeBelow) with(density) { (-5).dp.roundToPx() } else popupH
+            // Seamless pointer caret bridging over the 1dp pill border
+            val arrowHalfW = with(density) { 5.5.dp.roundToPx() }
+            val arrowYOffset = if (layout.placeBelow) with(density) { (-5).dp.roundToPx() } else popupH - with(density) { 1.dp.roundToPx() }
             Canvas(
                 modifier = Modifier
                     .offset { IntOffset(layout.arrowX.roundToInt() - arrowHalfW, arrowYOffset) }
-                    .size(10.dp, 5.dp),
+                    .size(11.dp, 6.dp),
             ) {
-                val path = Path().apply {
+                val w = size.width
+                val h = size.height
+                val fillPath = Path().apply {
                     if (layout.placeBelow) {
-                        moveTo(size.width * 0.5f, 0f)
-                        lineTo(size.width, size.height)
-                        lineTo(0f, size.height)
+                        moveTo(0f, h)
+                        lineTo(w * 0.5f, 0f)
+                        lineTo(w, h)
                     } else {
                         moveTo(0f, 0f)
-                        lineTo(size.width, 0f)
-                        lineTo(size.width * 0.5f, size.height)
+                        lineTo(w, 0f)
+                        lineTo(w * 0.5f, h)
                     }
                     close()
                 }
-                drawPath(path, popBg)
+                drawPath(fillPath, popBg)
+                val stroke = Stroke(width = 1.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val edgePath = Path().apply {
+                    if (layout.placeBelow) {
+                        moveTo(0f, h)
+                        lineTo(w * 0.5f, 0f)
+                        lineTo(w, h)
+                    } else {
+                        moveTo(0f, 0f)
+                        lineTo(w * 0.5f, h)
+                        lineTo(w, 0f)
+                    }
+                }
+                drawPath(edgePath, popBorder, style = stroke)
+                val seamY = if (layout.placeBelow) h else 0f
+                drawLine(popBg, Offset(1.dp.toPx(), seamY), Offset(w - 1.dp.toPx(), seamY), strokeWidth = 1.6.dp.toPx())
             }
         }
 
         if (showMore) {
             val menuY = popupH + with(density) { 6.dp.roundToPx() }
-            val menuX = max(0, popupW - with(density) { 112.dp.roundToPx() })
+            val menuX = max(0, popupW - with(density) { 114.dp.roundToPx() })
             Column(
                 modifier = Modifier
                     .offset { IntOffset(menuX, menuY) }
-                    .widthIn(min = 112.dp)
+                    .widthIn(min = 114.dp)
+                    .shadow(16.dp, pillShape, clip = false)
                     .clip(pillShape)
                     .background(popBg)
                     .border(1.dp, popBorder, pillShape)
@@ -186,7 +210,7 @@ private fun PopupActionButton(label: String, primary: Boolean, onClick: () -> Un
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .height(28.dp)
+            .height(30.dp)
             .clip(RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 13.dp),
@@ -207,7 +231,7 @@ private fun PopupDivider() {
         modifier = Modifier
             .width(1.dp)
             .fillMaxHeight(0.36f)
-            .background(Color(0x1CFFFFFF)),
+            .background(Color(0x20FFFFFF)),
     )
 }
 
@@ -217,7 +241,7 @@ private fun MoreItem(label: String, onClick: () -> Unit) {
         contentAlignment = Alignment.CenterStart,
         modifier = Modifier
             .height(34.dp)
-            .widthIn(min = 104.dp)
+            .widthIn(min = 106.dp)
             .clip(RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 11.dp),

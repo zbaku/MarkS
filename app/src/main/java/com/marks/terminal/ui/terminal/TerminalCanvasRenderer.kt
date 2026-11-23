@@ -2,9 +2,11 @@ package com.marks.terminal.ui.terminal
 
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import com.marks.terminal.vt.GhosttyNative
 import com.marks.terminal.vt.TerminalSnapshot
@@ -13,7 +15,8 @@ import kotlin.math.min
 
 /**
  * Pure Canvas renderer for GhosttyTerminalView: #000000 bg, #E2E6ED fg/cursor,
- * wide graphemes, BoxDrawing, search highlights, inline IME overlay, and waterdrop handles.
+ * wide graphemes, BoxDrawing, search highlights, inline IME overlay, Style B geometric
+ * teardrop selection handles, and Precision Magnifier Loupe during handle drag.
  */
 class TerminalCanvasRenderer(
     private val textPaint: Paint,
@@ -22,6 +25,7 @@ class TerminalCanvasRenderer(
     private var rowBatchChars = CharArray(512)
     private val singleCharBuf = CharArray(1)
     private val bgPaint = Paint()
+    private val selSpanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0x455BA8FF }
     private val boldTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     private val italicTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.ITALIC)
     private val boldItalicTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD_ITALIC)
@@ -32,62 +36,77 @@ class TerminalCanvasRenderer(
     private val composingUnderlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 3f; color = 0xFF5BA8FF.toInt()
     }
-    private val handleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL; color = 0xFF5BA8FF.toInt()
-    }
-    private val handleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE; strokeJoin = Paint.Join.ROUND; color = 0xFF000000.toInt()
-    }
+    private val handleStemPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xFF5BA8FF.toInt() }
+    private val handleDropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val handleHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0x365BA8FF }
     private val handlePath = Path()
     private val handleArcRect = RectF()
+    private val selSpanRect = RectF()
     private val curlyPath = Path()
     private val dashEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
+    private val loupeRenderer = SelectionLoupeRenderer(textPaint)
 
     fun draw(
-        canvas: Canvas,
-        snap: TerminalSnapshot?,
-        viewWidth: Int,
-        viewHeight: Int,
-        cellW: Float,
-        cellH: Float,
-        baselineOffset: Float,
-        density: Float,
-        composingText: String,
-        searchHighlights: IntArray?,
-        selectionAnchor: SelectionAnchorRect,
+        canvas: Canvas, snap: TerminalSnapshot?, viewWidth: Int, viewHeight: Int,
+        cellW: Float, cellH: Float, baselineOffset: Float, density: Float,
+        composingText: String, searchHighlights: IntArray?, selectionAnchor: SelectionAnchorRect,
         previewHighlightOnly: Boolean,
     ) {
         if (snap == null) { canvas.drawColor(0xFF000000.toInt()); return }
         val defBg = if (snap.defaultBgArgb != 0) snap.defaultBgArgb else 0xFF000000.toInt()
         canvas.drawColor(defBg)
 
-        drawBackgroundSpans(canvas, snap, cellW, cellH, defBg)
+        drawBackgroundSpans(canvas, snap, cellW, cellH, defBg, density)
         drawSearchHighlights(canvas, searchHighlights, snap.rows, snap.cols, cellW, cellH)
         if (previewHighlightOnly && selectionAnchor.hasSelection) {
-            bgPaint.color = 0x475BA8FF
-            canvas.drawRect(selectionAnchor.startX, selectionAnchor.startY, selectionAnchor.endX, selectionAnchor.endY + cellH, bgPaint)
+            val r = 2.5f * density
+            selSpanRect.set(selectionAnchor.startX, selectionAnchor.startY, selectionAnchor.endX, selectionAnchor.endY + cellH)
+            canvas.drawRoundRect(selSpanRect, r, r, selSpanPaint)
         }
         drawForegroundAndDecor(canvas, snap, cellW, cellH, baselineOffset)
         drawCursorAndComposing(canvas, snap, viewWidth, cellW, cellH, baselineOffset, composingText)
         drawScrollbar(canvas, snap, viewWidth, viewHeight)
-        if (selectionAnchor.hasSelection) drawWaterdropHandles(canvas, selectionAnchor, density)
+        if (selectionAnchor.hasSelection) {
+            drawGeometricTeardropHandles(canvas, selectionAnchor, density)
+            if (selectionAnchor.isDragging) {
+                loupeRenderer.draw(canvas, snap, viewWidth, viewHeight, cellW, cellH, baselineOffset, density, selectionAnchor, previewHighlightOnly)
+            }
+        }
     }
 
-    private fun drawBackgroundSpans(canvas: Canvas, snap: TerminalSnapshot, cw: Float, ch: Float, defBg: Int) {
+    private fun drawBackgroundSpans(canvas: Canvas, snap: TerminalSnapshot, cw: Float, ch: Float, defBg: Int, dp: Float) {
+        val cornerR = 2.5f * dp
         for (r in 0 until snap.rows) {
             val rowTop = r * ch
             var c = 0
             while (c < snap.cols) {
-                val bg = resolveCellBg(snap, r, c, snap.cellFlags(r, c))
+                val bg = resolveBaseCellBg(snap, r, c, snap.cellFlags(r, c))
                 var end = c + 1
-                while (end < snap.cols && resolveCellBg(snap, r, end, snap.cellFlags(r, end)) == bg) end++
+                while (end < snap.cols && resolveBaseCellBg(snap, r, end, snap.cellFlags(r, end)) == bg) end++
                 if (bg != defBg) {
                     bgPaint.color = bg
                     canvas.drawRect(c * cw, rowTop, end * cw, rowTop + ch, bgPaint)
                 }
                 c = end
             }
+            var sc = 0
+            while (sc < snap.cols) {
+                if (!isCellSelected(snap, r, sc)) { sc++; continue }
+                var send = sc + 1
+                while (send < snap.cols && isCellSelected(snap, r, send)) send++
+                selSpanRect.set(sc * cw, rowTop + 0.5f, send * cw, rowTop + ch - 0.5f)
+                canvas.drawRoundRect(selSpanRect, cornerR, cornerR, selSpanPaint)
+                sc = send
+            }
         }
+    }
+
+    private fun isCellSelected(snap: TerminalSnapshot, r: Int, c: Int): Boolean {
+        val flags = snap.cellFlags(r, c)
+        val wide = (flags ushr GhosttyNative.SNAP_FLAG_WIDE_SHIFT) and 0x3
+        val effCol = if (wide == GhosttyNative.CELL_WIDE_SPACER_TAIL && c > 0) c - 1 else c
+        val effFlags = if (effCol != c) snap.cellFlags(r, effCol) else flags
+        return (effFlags and GhosttyNative.SNAP_FLAG_SELECTED) != 0
     }
 
     private fun drawSearchHighlights(canvas: Canvas, highlights: IntArray?, snapRows: Int, snapCols: Int, cw: Float, ch: Float) {
@@ -134,6 +153,7 @@ class TerminalCanvasRenderer(
                 }
                 var fg = if ((flags and GhosttyNative.SNAP_FLAG_INVERSE) != 0) snap.cellBgArgb(r, c) else snap.cellFgArgb(r, c)
                 if ((flags and GhosttyNative.SNAP_FLAG_FAINT) != 0) fg = (fg and 0x00FFFFFF) or 0x99000000.toInt()
+                if (isCellSelected(snap, r, c)) fg = 0xFFFFFFFF.toInt()
 
                 val cellX = c * cw
                 val spanW = if (wide == GhosttyNative.CELL_WIDE_WIDE) cw * 2f else cw
@@ -230,7 +250,7 @@ class TerminalCanvasRenderer(
         if (composingText.isNotEmpty()) {
             val textW = composingTextPaint.measureText(composingText)
             val bx = cLeft.coerceIn(0f, max(0f, viewWidth - textW))
-            bgPaint.color = resolveCellBg(snap, cy, cx, snap.cellFlags(cy, cx))
+            bgPaint.color = resolveBaseCellBg(snap, cy, cx, snap.cellFlags(cy, cx))
             canvas.drawRect(bx, cTop, bx + textW, cTop + ch, bgPaint)
             composingTextPaint.color = snap.defaultFgArgb
             canvas.drawText(composingText, bx, cTop + baselineOffset, composingTextPaint)
@@ -247,21 +267,46 @@ class TerminalCanvasRenderer(
         canvas.drawRoundRect(RectF(viewWidth - 6f, thumbY, viewWidth - 1.5f, thumbY + thumbH), 2.5f, 2.5f, scrollBarPaint)
     }
 
-    private fun drawWaterdropHandles(canvas: Canvas, anchor: SelectionAnchorRect, dp: Float) {
+    private fun drawGeometricTeardropHandles(canvas: Canvas, anchor: SelectionAnchorRect, dp: Float) {
         val lh = anchor.lineHeight
-        canvas.drawRect(anchor.startX - dp, anchor.startY, anchor.startX + dp, anchor.startY + lh, handleFillPaint)
-        canvas.drawRect(anchor.endX - dp, anchor.endY, anchor.endX + dp, anchor.endY + lh, handleFillPaint)
-        handleStrokePaint.strokeWidth = 1.3f * dp
-        val r = 5f * dp
-        val lx = anchor.startX; val ly = anchor.startY + lh
-        handlePath.reset(); handlePath.moveTo(lx, ly); handlePath.lineTo(lx, ly + 8f * dp)
-        handleArcRect.set(lx - 2f * r, ly + 3f * dp, lx, ly + 13f * dp); handlePath.arcTo(handleArcRect, 0f, 270f, false); handlePath.close()
-        canvas.drawPath(handlePath, handleFillPaint); canvas.drawPath(handlePath, handleStrokePaint)
+        val halfStem = 0.9f * dp
+        val baseR = 6.5f * dp
+        handleDropPaint.setShadowLayer(4f * dp, 0f, 1.5f * dp, 0xCC000000.toInt())
 
-        val rx = anchor.endX; val ry = anchor.endY + lh
-        handlePath.reset(); handlePath.moveTo(rx, ry); handlePath.lineTo(rx, ry + 8f * dp)
-        handleArcRect.set(rx, ry + 3f * dp, rx + 2f * r, ry + 13f * dp); handlePath.arcTo(handleArcRect, 180f, -270f, false); handlePath.close()
-        canvas.drawPath(handlePath, handleFillPaint); canvas.drawPath(handlePath, handleStrokePaint)
+        drawSingleTeardrop(
+            canvas = canvas, x = anchor.startX, rowTop = anchor.startY, lh = lh,
+            halfStem = halfStem, r = if (anchor.isDragging && anchor.activeHandle == SelectionHandleHit.START) baseR * 1.12f else baseR,
+            isStart = true, active = anchor.isDragging && anchor.activeHandle == SelectionHandleHit.START, dp = dp,
+        )
+        drawSingleTeardrop(
+            canvas = canvas, x = anchor.endX, rowTop = anchor.endY, lh = lh,
+            halfStem = halfStem, r = if (anchor.isDragging && anchor.activeHandle == SelectionHandleHit.END) baseR * 1.12f else baseR,
+            isStart = false, active = anchor.isDragging && anchor.activeHandle == SelectionHandleHit.END, dp = dp,
+        )
+    }
+
+    private fun drawSingleTeardrop(
+        canvas: Canvas, x: Float, rowTop: Float, lh: Float, halfStem: Float,
+        r: Float, isStart: Boolean, active: Boolean, dp: Float,
+    ) {
+        val y = rowTop + lh
+        val cx = if (isStart) x - r else x + r
+        if (active) canvas.drawCircle(cx, y + r, 13.5f * dp, handleHaloPaint)
+        canvas.drawRoundRect(x - halfStem, rowTop, x + halfStem, y, halfStem, halfStem, handleStemPaint)
+        handlePath.reset()
+        handlePath.moveTo(x, y)
+        if (isStart) {
+            handlePath.lineTo(x, y + r)
+            handleArcRect.set(x - 2f * r, y, x, y + 2f * r)
+            handlePath.arcTo(handleArcRect, 0f, 270f, false)
+        } else {
+            handlePath.lineTo(x + r, y)
+            handleArcRect.set(x, y, x + 2f * r, y + 2f * r)
+            handlePath.arcTo(handleArcRect, 270f, 270f, false)
+        }
+        handlePath.close()
+        handleDropPaint.shader = LinearGradient(0f, y, 0f, y + 2f * r, 0xFF79C1FF.toInt(), 0xFF3C8DF2.toInt(), Shader.TileMode.CLAMP)
+        canvas.drawPath(handlePath, handleDropPaint)
     }
 
     private fun applyTextTypeface(isBold: Boolean, isItalic: Boolean) {
@@ -270,11 +315,10 @@ class TerminalCanvasRenderer(
         }
     }
 
-    private fun resolveCellBg(snap: TerminalSnapshot, r: Int, c: Int, flags: Int): Int {
+    private fun resolveBaseCellBg(snap: TerminalSnapshot, r: Int, c: Int, flags: Int): Int {
         val wide = (flags ushr GhosttyNative.SNAP_FLAG_WIDE_SHIFT) and 0x3
         val effCol = if (wide == GhosttyNative.CELL_WIDE_SPACER_TAIL && c > 0) c - 1 else c
         val effFlags = if (effCol != c) snap.cellFlags(r, effCol) else flags
-        if ((effFlags and GhosttyNative.SNAP_FLAG_SELECTED) != 0) return 0xFF192F47.toInt()
         return if ((effFlags and GhosttyNative.SNAP_FLAG_INVERSE) != 0) snap.cellFgArgb(r, effCol) else snap.cellBgArgb(r, effCol)
     }
 

@@ -37,10 +37,14 @@ class TerminalSelectionControllerTest {
         assertEquals(20f, anchor.endX, 0.01f)
         assertEquals(20f, anchor.endY, 0.01f)
         assertEquals(20f, anchor.lineHeight, 0.01f)
+        assertEquals(1, anchor.startCol)
+        assertEquals(0, anchor.startRow)
+        assertEquals(1, anchor.endCol)
+        assertEquals(1, anchor.endRow)
     }
 
     @Test
-    fun hitTestHandle_respects36dpRadiusAndDragHidesPopupFlag() {
+    fun hitTestHandle_respectsStyleBTeardropRadiusAndDragHidesPopupFlag() {
         val anchor = SelectionAnchorRect(
             startX = 100f,
             startY = 200f,
@@ -53,12 +57,12 @@ class TerminalSelectionControllerTest {
         val hitRadius = 72f // 36dp at density 2
         val dpScale = 2f
 
-        // Near left handle center (100 - 10, 220 + 16) = (90, 236)
+        // Near left teardrop belly (100 - 13, 220 + 13) = (87, 233)
         assertEquals(
             SelectionHandleHit.START,
             TerminalSelectionController.hitTestHandle(95f, 240f, anchor, hitRadius, dpScale),
         )
-        // Near right handle center (240 + 10, 220 + 16) = (250, 236)
+        // Near right teardrop belly (240 + 13, 220 + 13) = (253, 233)
         assertEquals(
             SelectionHandleHit.END,
             TerminalSelectionController.hitTestHandle(260f, 245f, anchor, hitRadius, dpScale),
@@ -71,18 +75,35 @@ class TerminalSelectionControllerTest {
     }
 
     @Test
-    fun controller_togglesDraggingFlagAndClearsSelection() {
+    fun controller_dragsBothHandlesIndependentlyAndSwapsOnCross() {
         val observed = mutableListOf<SelectionAnchorRect>()
         val ctrl = TerminalSelectionController { observed.add(it) }
         ctrl.setDebugPreview(snapshot = null, cols = 40, rows = 10, cellW = 10f, cellH = 20f, enabled = true)
         assertTrue(ctrl.anchor.hasSelection)
         assertFalse(ctrl.anchor.isDragging)
+        assertEquals(2, ctrl.anchor.startCol)
+        assertEquals(19, ctrl.anchor.endCol)
 
+        // Drag END handle further right to col 25
         ctrl.beginHandleDrag(SelectionHandleHit.END)
         assertTrue(ctrl.anchor.isDragging)
+        assertEquals(SelectionHandleHit.END, ctrl.anchor.activeHandle)
+        ctrl.updateDrag(session = null, col = 25, row = 2, xPx = 250f, yPx = 40f, viewH = 200)
+        assertEquals(2, ctrl.anchor.startCol)
+        assertEquals(25, ctrl.anchor.endCol)
+        assertEquals(260f, ctrl.anchor.endX, 0.01f)
 
-        ctrl.endDrag(session = null, col = 10, row = 2, xPx = 100f, yPx = 40f, viewH = 200)
+        // Drag START handle past END handle (to col 30 on row 2) -> endpoints swap and activeHandle flips to END!
+        ctrl.beginHandleDrag(SelectionHandleHit.START)
+        ctrl.updateDrag(session = null, col = 30, row = 2, xPx = 300f, yPx = 40f, viewH = 200)
+        assertEquals(SelectionHandleHit.END, ctrl.activeHandle)
+        assertEquals(SelectionHandleHit.END, ctrl.anchor.activeHandle)
+        assertEquals(25, ctrl.anchor.startCol)
+        assertEquals(30, ctrl.anchor.endCol)
+
+        ctrl.endDrag(session = null, col = 30, row = 2, xPx = 300f, yPx = 40f, viewH = 200)
         assertFalse(ctrl.anchor.isDragging)
+        assertEquals(SelectionHandleHit.NONE, ctrl.anchor.activeHandle)
 
         ctrl.clear(session = null)
         assertFalse(ctrl.anchor.hasSelection)

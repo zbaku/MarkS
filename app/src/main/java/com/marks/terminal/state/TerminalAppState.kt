@@ -262,6 +262,7 @@ class TerminalAppState(
         terminalViewRef?.setDebugSelectionPreview(false); terminalViewRef?.clearSelection()
     }
     fun selectAllVisible() = terminalViewRef?.selectAllVisible()
+    fun clearSelection() { terminalViewRef?.setDebugSelectionPreview(false); terminalViewRef?.clearSelection() }
     fun clearTerminal() { terminalViewRef?.clearSelection(); activeSessionId?.let { sessionMap[it]?.writeBytes("\u001b[2J\u001b[H".toByteArray()) } }
     fun resetTerminal() { terminalViewRef?.clearSelection(); activeSessionId?.let { sessionMap[it]?.writeBytes("\u001bc".toByteArray()) } }
     fun openSettings() { showContainerManage = false; showSettings = true }

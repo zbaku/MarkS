@@ -77,7 +77,9 @@ class MainActivity : ComponentActivity(), SafHost {
                     context = this,
                     scope = scope,
                     onDrawerToggle = { open ->
-                        scope.launch { if (open) drawerState.open() else drawerState.close() }
+                        scope.launch {
+                            runCatching { drawerState.snapTo(if (open) DrawerValue.Open else DrawerValue.Closed) }
+                        }
                     },
                 )
             }

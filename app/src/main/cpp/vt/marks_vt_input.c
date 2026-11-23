@@ -252,3 +252,79 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeClearSelection(JNIEnv *env, jclas
     pthread_mutex_unlock(&s->lock);
     vt_notify_frame_dirty(s);
 }
+
+static bool resolve_viewport_ref(marks_vt_session_t *s, jint col, jint row, GhosttyGridRef *out_ref) {
+    if (s->cols == 0 || s->rows == 0) return false;
+    uint16_t cx = (uint16_t)(col < 0 ? 0 : (col >= s->cols ? s->cols - 1 : col));
+    uint32_t cy = (uint32_t)(row < 0 ? 0 : (row >= s->rows ? s->rows - 1 : row));
+    GhosttyPoint pt = { .tag = GHOSTTY_POINT_TAG_VIEWPORT, .value = { .coordinate = { .x = cx, .y = cy } } };
+    return ghostty_terminal_grid_ref(s->terminal, pt, out_ref) == GHOSTTY_SUCCESS;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_marks_terminal_vt_GhosttyNative_nativeSelectWordAt(
+    JNIEnv *env, jclass clazz, jlong handle, jint col, jint row) {
+    (void)env; (void)clazz;
+    marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
+    if (!s) return JNI_FALSE;
+    pthread_mutex_lock(&s->lock);
+    GhosttyGridRef ref = {0};
+    if (!resolve_viewport_ref(s, col, row, &ref)) { pthread_mutex_unlock(&s->lock); return JNI_FALSE; }
+    GhosttyTerminalSelectWordOptions opts = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);
+    opts.ref = ref;
+    GhosttySelection sel = {0};
+    if (ghostty_terminal_select_word(s->terminal, &opts, &sel) != GHOSTTY_SUCCESS) {
+        sel = (GhosttySelection){ .start = ref, .end = ref, .rectangle = false };
+    }
+    GhosttyResult rc = ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+    pthread_mutex_unlock(&s->lock);
+    if (rc == GHOSTTY_SUCCESS) { vt_notify_frame_dirty(s); return JNI_TRUE; }
+    return JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_marks_terminal_vt_GhosttyNative_nativeMoveSelectionHandle(
+    JNIEnv *env, jclass clazz, jlong handle, jboolean move_start, jint col, jint row) {
+    (void)env; (void)clazz;
+    marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
+    if (!s) return 0;
+    pthread_mutex_lock(&s->lock);
+    GhosttyGridRef target = {0};
+    if (!resolve_viewport_ref(s, col, row, &target)) { pthread_mutex_unlock(&s->lock); return 0; }
+    GhosttySelection cur = {0}, ord = {0};
+    if (ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &cur) != GHOSTTY_SUCCESS) {
+        cur = (GhosttySelection){ .start = target, .end = target, .rectangle = false };
+    }
+    if (ghostty_terminal_selection_ordered(s->terminal, &cur, GHOSTTY_SELECTION_ORDER_FORWARD, &ord) != GHOSTTY_SUCCESS) {
+        ord = cur;
+    }
+    GhosttySelection next = { .start = move_start ? target : ord.start, .end = move_start ? ord.end : target, .rectangle = false };
+    GhosttySelectionOrder order = GHOSTTY_SELECTION_ORDER_FORWARD;
+    ghostty_terminal_selection_order(s->terminal, &next, &order);
+    GhosttySelection final_sel = next;
+    jint active_handle = move_start ? 1 : 2;
+    if (order == GHOSTTY_SELECTION_ORDER_REVERSE || order == GHOSTTY_SELECTION_ORDER_MIRRORED_REVERSE) {
+        if (ghostty_terminal_selection_ordered(s->terminal, &next, GHOSTTY_SELECTION_ORDER_FORWARD, &final_sel) != GHOSTTY_SUCCESS) {
+            final_sel = (GhosttySelection){ .start = next.end, .end = next.start, .rectangle = false };
+        }
+        active_handle = move_start ? 2 : 1;
+    }
+    GhosttyResult rc = ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &final_sel);
+    pthread_mutex_unlock(&s->lock);
+    if (rc == GHOSTTY_SUCCESS) { vt_notify_frame_dirty(s); return active_handle; }
+    return 0;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_marks_terminal_vt_GhosttyNative_nativeSelectAll(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env; (void)clazz;
+    marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
+    if (!s) return JNI_FALSE;
+    pthread_mutex_lock(&s->lock);
+    GhosttySelection sel = {0};
+    GhosttyResult rc = ghostty_terminal_select_all(s->terminal, &sel);
+    if (rc == GHOSTTY_SUCCESS) rc = ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+    pthread_mutex_unlock(&s->lock);
+    if (rc == GHOSTTY_SUCCESS) { vt_notify_frame_dirty(s); return JNI_TRUE; }
+    return JNI_FALSE;
+}
