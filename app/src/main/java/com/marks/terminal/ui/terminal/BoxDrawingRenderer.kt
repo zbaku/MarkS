@@ -1,4 +1,4 @@
-package com.marks.terminal.ui
+package com.marks.terminal.ui.terminal
 
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -159,7 +159,6 @@ object BoxDrawingRenderer {
         val cx = x + w * 0.5f
         val cy = y + h * 0.5f
 
-        // Diagonals ╱ ╲ ╳
         if (cp in 0x2571..0x2573) {
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = light
@@ -169,7 +168,6 @@ object BoxDrawingRenderer {
             return
         }
 
-        // Rounded arcs ╭ ╮ ╯ ╰ rendered as a single continuous path for seamless joins
         if (cp in 0x256D..0x2570) {
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = light
@@ -178,25 +176,25 @@ object BoxDrawingRenderer {
             val r = max(2f, minOf(w, h) * 0.45f)
             arcPath.reset()
             when (cp) {
-                0x256D -> { // ╭ right -> arc -> down
+                0x256D -> {
                     arcPath.moveTo(x + w, cy)
                     arcPath.lineTo(cx + r, cy)
                     arcPath.arcTo(RectF(cx, cy, cx + 2 * r, cy + 2 * r), 270f, -90f, false)
                     arcPath.lineTo(cx, y + h)
                 }
-                0x256E -> { // ╮ left -> arc -> down
+                0x256E -> {
                     arcPath.moveTo(x, cy)
                     arcPath.lineTo(cx - r, cy)
                     arcPath.arcTo(RectF(cx - 2 * r, cy, cx, cy + 2 * r), 270f, 90f, false)
                     arcPath.lineTo(cx, y + h)
                 }
-                0x256F -> { // ╯ left -> arc -> up
+                0x256F -> {
                     arcPath.moveTo(x, cy)
                     arcPath.lineTo(cx - r, cy)
                     arcPath.arcTo(RectF(cx - 2 * r, cy - 2 * r, cx, cy), 90f, -90f, false)
                     arcPath.lineTo(cx, y)
                 }
-                0x2570 -> { // ╰ right -> arc -> up
+                0x2570 -> {
                     arcPath.moveTo(x + w, cy)
                     arcPath.lineTo(cx + r, cy)
                     arcPath.arcTo(RectF(cx, cy - 2 * r, cx + 2 * r, cy), 90f, 90f, false)
@@ -207,7 +205,6 @@ object BoxDrawingRenderer {
             return
         }
 
-        // Dashed horizontal / vertical lines
         val dashCount = when (cp) {
             0x254C, 0x254D, 0x254E, 0x254F -> 2
             0x2504, 0x2505, 0x2506, 0x2507 -> 3
@@ -240,7 +237,6 @@ object BoxDrawingRenderer {
             return
         }
 
-        // Solid arms snapped to exact cell edges so neighboring cells join seamlessly
         val maxV = maxOf(up, down)
         val maxH = maxOf(left, right)
         val vExt = if (maxV == ARM_DOUBLE) dblGap + light * 0.5f else if (maxV == ARM_HEAVY) heavy * 0.5f else light * 0.5f
@@ -287,23 +283,22 @@ object BoxDrawingRenderer {
         val hw = w * 0.5f
         val hh = h * 0.5f
         when (cp) {
-            0x2580 -> canvas.drawRect(x, y, x + w, y + hh, paint) // ▀
-            in 0x2581..0x2588 -> { // ▁..█
+            0x2580 -> canvas.drawRect(x, y, x + w, y + hh, paint)
+            in 0x2581..0x2588 -> {
                 val frac = (cp - 0x2580) / 8f
                 canvas.drawRect(x, y + h * (1f - frac), x + w, y + h, paint)
             }
-            in 0x2589..0x258F -> { // ▉..▏
+            in 0x2589..0x258F -> {
                 val frac = (0x2590 - cp) / 8f
                 canvas.drawRect(x, y, x + w * frac, y + h, paint)
             }
-            0x2590 -> canvas.drawRect(x + hw, y, x + w, y + h, paint) // ▐
-            0x2591 -> { paint.alpha = (paint.alpha * 0.25f).toInt(); canvas.drawRect(x, y, x + w, y + h, paint) } // ░
-            0x2592 -> { paint.alpha = (paint.alpha * 0.50f).toInt(); canvas.drawRect(x, y, x + w, y + h, paint) } // ▒
-            0x2593 -> { paint.alpha = (paint.alpha * 0.75f).toInt(); canvas.drawRect(x, y, x + w, y + h, paint) } // ▓
-            0x2594 -> canvas.drawRect(x, y, x + w, y + h * 0.125f, paint) // ▔
-            0x2595 -> canvas.drawRect(x + w * 0.875f, y, x + w, y + h, paint) // ▕
+            0x2590 -> canvas.drawRect(x + hw, y, x + w, y + h, paint)
+            0x2591 -> { paint.alpha = (paint.alpha * 0.25f).toInt(); canvas.drawRect(x, y, x + w, y + h, paint) }
+            0x2592 -> { paint.alpha = (paint.alpha * 0.50f).toInt(); canvas.drawRect(x, y, x + w, y + h, paint) }
+            0x2593 -> { paint.alpha = (paint.alpha * 0.75f).toInt(); canvas.drawRect(x, y, x + w, y + h, paint) }
+            0x2594 -> canvas.drawRect(x, y, x + w, y + h * 0.125f, paint)
+            0x2595 -> canvas.drawRect(x + w * 0.875f, y, x + w, y + h, paint)
             else -> {
-                // Quadrants U+2596..U+259F: bit 0=UL, 1=UR, 2=LL, 3=LR
                 val mask = when (cp) {
                     0x2596 -> 0b0100; 0x2597 -> 0b1000; 0x2598 -> 0b0001; 0x2599 -> 0b1101
                     0x259A -> 0b1001; 0x259B -> 0b0111; 0x259C -> 0b1011; 0x259D -> 0b0010

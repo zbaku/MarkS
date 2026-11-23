@@ -1,5 +1,7 @@
 package com.marks.terminal.ui
 
+import com.marks.terminal.ui.terminal.ImeInputTranslator
+import com.marks.terminal.ui.terminal.TerminalUrlDetector
 import com.marks.terminal.vt.GhosttyNative
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

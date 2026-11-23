@@ -1,5 +1,6 @@
 package com.marks.terminal.ui
 
+import com.marks.terminal.ui.terminal.BoxDrawingRenderer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
