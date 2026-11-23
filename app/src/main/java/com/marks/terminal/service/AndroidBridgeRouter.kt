@@ -9,7 +9,10 @@ import java.io.File
 class AndroidBridgeRouter(
     private val context: Context,
     private val proxyManager: ProxyEnvironmentManager,
+    private val inFlightProvider: () -> Int = { 0 },
 ) : BridgeOperationHandler {
+    private val backupManager by lazy { ContainerBackupManager(context) }
+    private val auditFile by lazy { File(context.filesDir, "logs/security-audit.log") }
 
     override fun handle(request: BridgeRequest, binaryPayload: ByteArray): BridgeHandlerOutcome {
         val sid = request.meta["session_id"]
@@ -39,27 +42,16 @@ class AndroidBridgeRouter(
                 "net_diag" -> okText(request, BridgeClipboardAndInfo.runNetworkDiagnostics(context, proxyManager, sid), "application/json")
                 "vibrate" -> okText(request, BridgeClipboardAndInfo.handleVibrate(context, request.args))
                 "proxy" -> okText(request, proxyManager.handleCli(request.args, sid))
-                "doctor" -> okText(request, runQuickDoctor(sid))
-                "backup" -> okText(request, "Container backup CLI lands in Stage 5; use UI「管理容器」for resets now")
+                "backup" -> okText(request, backupManager.handleCli(request.args))
+                "doctor" -> okText(request, TerminalHealthMonitor.probe(context, proxyManager, sid, inFlightProvider()).second)
                 else -> err(request, "ERR_UNSUPPORTED", "Unknown operation: ${request.operation}")
             }
         }.getOrElse { t ->
-            err(request, "ERR_BAD_REQUEST", t.message ?: t.javaClass.simpleName)
-        }
-    }
-
-    private fun runQuickDoctor(sid: String?): String {
-        val sockPath = RootDaemonManager.socketPath(context)
-        val health = RootDaemonManager.queryHealth(sockPath)
-        val resolv = File(context.filesDir, "run/net/resolv.conf")
-        val dnsLines = if (resolv.isFile) resolv.readLines().filter { it.startsWith("nameserver") }.size else 0
-        return buildString {
-            appendLine("marks-doctor:")
-            appendLine("  rootd_pid=${health?.pid ?: -1} alive_sessions=${health?.aliveSessions ?: 0} ns_ok=${health?.nsOk ?: false}")
-            appendLine("  bridge_sock=${File(AndroidBridgeServer.socketPath(context)).exists()}")
-            appendLine("  resolv_conf_servers=$dnsLines")
-            appendLine("  vibrate=${BridgeClipboardAndInfo.isVibrateEnabled(context)}")
-            append("  proxy=${proxyManager.formatRedactedStatus(sid).replace('\n', ' ')}")
+            val msg = t.message ?: t.javaClass.simpleName
+            if (msg.contains("unauthorized") || msg.contains("traversal") || msg.contains("escapes")) {
+                RootSecurityManager.recordAudit(auditFile, "BRIDGE_REJECTED", "${request.operation} ${request.args}: $msg")
+            }
+            err(request, "ERR_BAD_REQUEST", msg)
         }
     }
 

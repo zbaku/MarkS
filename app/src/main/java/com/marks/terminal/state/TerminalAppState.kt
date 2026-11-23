@@ -10,11 +10,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.marks.terminal.service.BackupScope
 import com.marks.terminal.service.BridgeClipboardAndInfo
+import com.marks.terminal.service.ContainerBackupManager
 import com.marks.terminal.service.DebugSelfTestRunner
 import com.marks.terminal.service.RootDaemonManager
 import com.marks.terminal.service.RootfsInstaller
 import com.marks.terminal.service.TerminalForegroundService
+import com.marks.terminal.ui.ContainerBackupItemUi
 import com.marks.terminal.ui.ExtraKeyAction
 import com.marks.terminal.ui.SessionUiItem
 import com.marks.terminal.ui.terminal.GhosttyTerminalView
@@ -50,6 +53,8 @@ class TerminalAppState(
     private var viewportState by mutableStateOf(ScrollViewportState())
 
     val scrollbackManager = TerminalScrollbackManager(context)
+    val backupManager = ContainerBackupManager(context)
+    val backupItems = mutableStateListOf<ContainerBackupItemUi>()
     val lifecycleManager = SessionLifecycleManager(RootdDaemonSessionBackend(sockPath), SharedPreferencesSessionMetaStore(prefs))
     val searchController = TerminalSearchController(scope) { snap ->
         searchActive = snap.active; searchQuery = snap.query; searchCaseSensitive = snap.caseSensitive
@@ -185,11 +190,10 @@ class TerminalAppState(
     fun createSession() { scope.launch { createSessionAwait("bash") } }
 
     suspend fun createSessionAwait(title: String = "bash"): Int? = withContext(Dispatchers.IO) {
-        val created = lifecycleManager.createSession(terminalCols, terminalRows, title)
+        val created = runCatching { lifecycleManager.createSession(terminalCols, terminalRows, title) }
+            .getOrElse { t -> withContext(Dispatchers.Main) { showToast(t.message ?: "无法创建新会话") }; return@withContext null }
         attachSessionWithRecovery(created.id, created.uuid, 0L)
-        withContext(Dispatchers.Main) {
-            syncUiSessions(); selectSession(created.id); updateForegroundNotification()
-        }
+        withContext(Dispatchers.Main) { syncUiSessions(); selectSession(created.id); updateForegroundNotification() }
         created.id
     }
 
@@ -261,11 +265,22 @@ class TerminalAppState(
     fun clearTerminal() { terminalViewRef?.clearSelection(); activeSessionId?.let { sessionMap[it]?.writeBytes("\u001b[2J\u001b[H".toByteArray()) } }
     fun resetTerminal() { terminalViewRef?.clearSelection(); activeSessionId?.let { sessionMap[it]?.writeBytes("\u001bc".toByteArray()) } }
     fun openSettings() { showContainerManage = false; showSettings = true }
-    fun openContainerManage() { showSettings = false; showContainerManage = true }
+    fun openContainerManage() { showSettings = false; refreshBackups(); showContainerManage = true }
     fun closeOverlays() { showSettings = false; showContainerManage = false }
     fun rebuildBaseSystem() { closeOverlays(); startOrReconnect(ContainerResetKind.REBUILD_BASE) }
     fun restoreDefaultEnv() { closeOverlays(); startOrReconnect(ContainerResetKind.RESTORE_DEFAULT) }
     fun clearUserData() { closeOverlays(); startOrReconnect(ContainerResetKind.CLEAR_ALL) }
+    fun refreshBackups() { scope.launch(Dispatchers.IO) { val items = ContainerBackupManager.toUiItems(backupManager.listBackups()); withContext(Dispatchers.Main) { backupItems.clear(); backupItems.addAll(items) } } }
+    fun createBackup(fullPersist: Boolean) { scope.launch(Dispatchers.IO) { val res = runCatching { backupManager.createBackup(if (fullPersist) BackupScope.FULL_PERSIST else BackupScope.CONFIG_ONLY) }; withContext(Dispatchers.Main) { refreshBackups(); showToast(res.fold({ "已创建备份 ${it.id}" }, { "备份失败: ${it.message}" })) } } }
+    fun verifyBackup(id: String) { scope.launch(Dispatchers.IO) { val r = backupManager.verifyBackup(id); withContext(Dispatchers.Main) { showToast(r.reason) } } }
+    fun restoreBackup(id: String) {
+        closeOverlays(); isReady = false; updateBootStatus("正在校验并恢复备份 $id...")
+        scope.launch(Dispatchers.IO) {
+            val r = backupManager.restoreBackup(id)
+            withContext(Dispatchers.Main) { showToast(r.message); refreshBackups() }
+            startOrReconnect(null)
+        }
+    }
     fun openSearch() = searchController.open(activeSearchBackend())
     fun updateSearchQuery(q: String) { searchController.updateQuery(q, activeSearchBackend()) }
     fun toggleSearchCaseSensitive() { searchController.toggleCaseSensitive(activeSearchBackend()) }
@@ -312,11 +327,7 @@ class TerminalAppState(
     fun dispose() = closeAllLocalSessions()
 
     private fun activeSearchBackend(): GhosttySearchBackend? = activeSessionId?.let { sessionMap[it] }?.let(::GhosttySearchBackend)
-    private fun syncUiSessions() {
-        sessionItems.clear()
-        sessionItems.addAll(lifecycleManager.toUiItems())
-        activeSessionId = lifecycleManager.activeSessionId
-    }
+    private fun syncUiSessions() { sessionItems.clear(); sessionItems.addAll(lifecycleManager.toUiItems()); activeSessionId = lifecycleManager.activeSessionId }
     private fun closeAllLocalSessions() { sessionMap.values.forEach { it.close() }; sessionMap.clear() }
     private fun updateBootStatus(msg: String) { scope.launch(Dispatchers.Main) { bootStatus = msg } }
     private fun updateForegroundNotification() = TerminalForegroundService.updateStatus(context, sessionItems.size.coerceAtLeast(1), "Ubuntu 26.04.1 LTS 运行中")
@@ -333,8 +344,5 @@ class TerminalAppState(
         }
         if (tag.isNotBlank()) { if (isNotEmpty()) append(" · "); append(tag) }
     }
-    private fun parseOscPwd(raw: String): String {
-        if (raw.isBlank()) return "/root"
-        return if (raw.startsWith("file://")) runCatching { URI(raw).path }.getOrNull()?.ifBlank { "/root" } ?: raw else raw
-    }
+    private fun parseOscPwd(raw: String): String = if (raw.isBlank()) "/root" else if (raw.startsWith("file://")) runCatching { URI(raw).path }.getOrNull()?.ifBlank { "/root" } ?: raw else raw
 }

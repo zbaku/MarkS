@@ -168,7 +168,7 @@ class ProxyEnvironmentManager(
     companion object {
         private val CRED_REGEX = Regex("([a-zA-Z0-9+.-]+://)([^/@\\s]+)@")
 
-        fun redactUrl(url: String): String = CRED_REGEX.replace(url) { mr -> "${mr.groupValues[1]}***@" }
+        fun redactUrl(url: String): String = RootSecurityManager.redactSensitive(CRED_REGEX.replace(url) { mr -> "${mr.groupValues[1]}***@" })
 
         fun resolveEffective(
             temp: ProxyConfig?,

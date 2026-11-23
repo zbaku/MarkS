@@ -2,6 +2,7 @@ package com.marks.terminal.state
 
 import com.marks.terminal.service.ForegroundInfo
 import com.marks.terminal.service.NewSessionResult
+import com.marks.terminal.service.ResourceMonitor
 import com.marks.terminal.service.RootDaemonManager
 import com.marks.terminal.service.RootdSessionInfo
 import com.marks.terminal.ui.SessionUiItem
@@ -245,6 +246,10 @@ class SessionLifecycleManager(
 
     suspend fun createSession(cols: Int, rows: Int, title: String = "bash"): SessionLifecycleEvent.SessionCreated =
         sessionMutex.withLock {
+            val activeCount = synchronized(this) { snapshotRecords().size }
+            require(ResourceMonitor.canCreateSession(activeCount)) {
+                "已达到最大会话上限 (${ResourceMonitor.MAX_SESSIONS})"
+            }
             val created = backend.createSession(cols, rows, title)
             synchronized(this) {
                 records[created.id] = ManagedSessionRecord(id = created.id, uuid = created.uuid, cols = cols, rows = rows, state = SessionState.DETACHED, oscTitle = title)

@@ -38,6 +38,8 @@ class AndroidBridgeServer(
     private var serverSock: LocalServerSocket? = null
     private var acceptThread: Thread? = null
 
+    fun inFlightCount(): Int = (maxConcurrent - concurrencyLimit.availablePermits()).coerceAtLeast(0)
+
     fun start(): Boolean {
         if (!running.compareAndSet(false, true)) return true
         return runCatching {

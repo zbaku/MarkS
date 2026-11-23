@@ -192,9 +192,11 @@ object RootfsInstaller {
             else "正在优雅停止守护并重建基础系统（保留持久化数据）...",
         )
         gracefulStopDaemon(context, suBin, killSessions = true)
-        val rmTargets = if (clearPersist) "'$rootfsPath' '$runPath' '$persistPath'" else "'$rootfsPath' '$runPath'"
+        val resetRunTargets = "'$runPath/host' '$runPath/sessions' '$runPath/rootd.sock' '$runPath/rootd.pid' '$runPath/audit.log'"
+        val rmTargets = if (clearPersist) "'$rootfsPath' $resetRunTargets '$persistPath'" else "'$rootfsPath' $resetRunTargets"
         runSuCommand(suBin, "rm -rf $rmTargets")
         ensureInstalled(context, onProgress)
+        TerminalForegroundService.rebindBridgeAndDns(context)
     }
 
     private fun ensurePersistSeeded(suBin: String, filesDir: File, rootfs: File) {

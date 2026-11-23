@@ -27,6 +27,7 @@ class TerminalForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var dnsSync: NetworkDnsSync? = null
+    private var proxyManager: ProxyEnvironmentManager? = null
     private var bridgeServer: AndroidBridgeServer? = null
 
     override fun onCreate() {
@@ -43,8 +44,8 @@ class TerminalForegroundService : Service() {
             acquire()
         }
         dnsSync = NetworkDnsSync(this).apply { start() }
-        val proxyMgr = ProxyEnvironmentManager(this)
-        val router = AndroidBridgeRouter(this, proxyMgr)
+        proxyManager = ProxyEnvironmentManager(this)
+        val router = AndroidBridgeRouter(this, proxyManager!!) { bridgeServer?.inFlightCount() ?: 0 }
         val server = AndroidBridgeServer(AndroidBridgeServer.socketPath(this), router)
         isBridgeListening = server.start()
         bridgeServer = server
@@ -57,9 +58,20 @@ class TerminalForegroundService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_REBIND_BRIDGE -> {
+                dnsSync?.syncCurrent()
+                if (!isBridgeListening || !java.io.File(AndroidBridgeServer.socketPath(this)).exists()) {
+                    bridgeServer?.stop()
+                    val router = AndroidBridgeRouter(this, proxyManager ?: ProxyEnvironmentManager(this)) { bridgeServer?.inFlightCount() ?: 0 }
+                    val server = AndroidBridgeServer(AndroidBridgeServer.socketPath(this), router)
+                    isBridgeListening = server.start()
+                    bridgeServer = server
+                }
+            }
             else -> {
                 val count = intent?.getIntExtra(EXTRA_SESSION_COUNT, 1) ?: 1
                 val status = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "Ubuntu 26.04.1 LTS 运行中"
+                updatePowerLocksForSessions(count)
                 val notif = buildOngoingNotification(count, status)
                 if (Build.VERSION.SDK_INT >= 34) {
                     startForeground(ONGOING_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -69,6 +81,16 @@ class TerminalForegroundService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun updatePowerLocksForSessions(sessionCount: Int) {
+        val hold = ResourceMonitor.shouldHoldPowerLocks(sessionCount)
+        runCatching {
+            wakeLock?.let { wl -> if (hold && !wl.isHeld) wl.acquire() else if (!hold && wl.isHeld) wl.release() }
+        }
+        runCatching {
+            wifiLock?.let { wf -> if (hold && !wf.isHeld) wf.acquire() else if (!hold && wf.isHeld) wf.release() }
+        }
     }
 
     override fun onDestroy() {
@@ -111,6 +133,7 @@ class TerminalForegroundService : Service() {
         private const val ONGOING_NOTIF_ID = 1001
         private const val ACTION_UPDATE = "com.marks.terminal.ACTION_UPDATE"
         private const val ACTION_STOP = "com.marks.terminal.ACTION_STOP"
+        private const val ACTION_REBIND_BRIDGE = "com.marks.terminal.ACTION_REBIND_BRIDGE"
         private const val EXTRA_SESSION_COUNT = "session_count"
         private const val EXTRA_STATUS_TEXT = "status_text"
         private val alertId = AtomicInteger(2000)
@@ -145,6 +168,10 @@ class TerminalForegroundService : Service() {
 
         fun stop(context: Context) {
             runCatching { context.startService(Intent(context, TerminalForegroundService::class.java).apply { action = ACTION_STOP }) }
+        }
+
+        fun rebindBridgeAndDns(context: Context) {
+            runCatching { context.startService(Intent(context, TerminalForegroundService::class.java).apply { action = ACTION_REBIND_BRIDGE }) }
         }
 
         fun postAlert(

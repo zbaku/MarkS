@@ -35,6 +35,7 @@ object DebugSelfTestRunner {
     suspend fun run(context: Context, appState: TerminalAppState, action: String) {
         if (!BuildConfig.DEBUG) return
         if (Stage4SelfTestRunner.run(context, appState, action)) return
+        if (Stage5SelfTestRunner.run(context, appState, action)) return
         when (action) {
             "stage3_drill" -> runStage3Drill(context, appState)
             "stage3_verify_reattach" -> runStage3VerifyReattach(context, appState)

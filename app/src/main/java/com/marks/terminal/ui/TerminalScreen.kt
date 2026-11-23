@@ -211,13 +211,13 @@ fun TerminalScreen(
 
             if (state.showContainerManage) {
                 ContainerManageSheet(
-                    backups = emptyList(),
+                    backups = state.backupItems,
                     onRebuildBaseSystem = { state.rebuildBaseSystem() },
                     onRestoreDefaultEnv = { state.restoreDefaultEnv() },
                     onClearUserData = { state.clearUserData() },
-                    onCreateBackup = { state.showToast("备份功能将在 Stage 5 接入") },
-                    onVerifyBackup = { state.showToast("备份校验将在 Stage 5 接入") },
-                    onRestoreBackup = { state.showToast("备份恢复将在 Stage 5 接入") },
+                    onCreateBackup = { full -> state.createBackup(full) },
+                    onVerifyBackup = { id -> state.verifyBackup(id) },
+                    onRestoreBackup = { id -> state.restoreBackup(id) },
                     onDismiss = { state.closeOverlays() },
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )

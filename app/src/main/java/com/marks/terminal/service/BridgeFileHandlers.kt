@@ -302,7 +302,8 @@ object BridgeFileHandlers {
             else -> raw
         }
         require(!isUnauthorizedPrivatePath(mapped)) { "unauthorized path: $raw" }
-        return File(mapped)
+        val allowed = listOf(Environment.getExternalStorageDirectory(), File("/storage/emulated/0"), File("/tmp/marks-shared"))
+        return RootSecurityManager.validateReadablePath(mapped, allowed).getOrElse { throw IllegalArgumentException(it.message ?: "unauthorized path") }
     }
 
     private fun resolveWritableDestFile(context: Context, dst: String, src: String): File {
