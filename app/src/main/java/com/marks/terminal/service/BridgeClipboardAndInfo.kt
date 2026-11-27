@@ -12,7 +12,7 @@ import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.StatFs
 import android.os.VibrationEffect
 import android.os.VibratorManager
@@ -69,7 +69,13 @@ object BridgeClipboardAndInfo {
     const val MAX_CLIP_CACHE_FILES = 50
     const val MAX_CLIP_CACHE_BYTES = 100L * 1024L * 1024L
     private val json = Json { prettyPrint = true; encodeDefaults = true }
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val clipboardThread by lazy {
+        HandlerThread("MarksClipboardWorker").apply {
+            isDaemon = true
+            start()
+        }
+    }
+    private val clipboardHandler by lazy { Handler(clipboardThread.looper) }
 
     fun sharedDir(context: Context): File = File(context.filesDir, "shared").apply { mkdirs() }
 
@@ -96,14 +102,15 @@ object BridgeClipboardAndInfo {
     }
 
     fun writeClipboard(context: Context, mime: String, data: ByteArray): Boolean {
-        return runOnMainSync {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runOnMainSync false
+        val appCtx = context.applicationContext ?: context
+        return runOnClipboardThreadSync {
+            val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runOnClipboardThreadSync false
             if (mime.startsWith("image/")) {
-                val sd = sharedDir(context)
+                val sd = sharedDir(appCtx)
                 val path = stageClipboardPngFallback(sd, data)
                 val file = File(sd, File(path).name)
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                cm.setPrimaryClip(ClipData.newUri(context.contentResolver, "MarkS Image", uri))
+                val uri = FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", file)
+                cm.setPrimaryClip(ClipData.newUri(appCtx.contentResolver, "MarkS Image", uri))
             } else {
                 cm.setPrimaryClip(ClipData.newPlainText("MarkS", String(data, Charsets.UTF_8)))
             }
@@ -112,19 +119,20 @@ object BridgeClipboardAndInfo {
     }
 
     fun readClipboard(context: Context, wantImage: Boolean): Pair<String, ByteArray> {
-        val result = runOnMainSync {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runOnMainSync "text/plain" to ByteArray(0)
-            val clip = cm.primaryClip ?: return@runOnMainSync "text/plain" to ByteArray(0)
-            if (clip.itemCount == 0) return@runOnMainSync "text/plain" to ByteArray(0)
+        val appCtx = context.applicationContext ?: context
+        val result = runOnClipboardThreadSync {
+            val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runOnClipboardThreadSync "text/plain" to ByteArray(0)
+            val clip = cm.primaryClip ?: return@runOnClipboardThreadSync "text/plain" to ByteArray(0)
+            if (clip.itemCount == 0) return@runOnClipboardThreadSync "text/plain" to ByteArray(0)
             val item = clip.getItemAt(0)
             val uri = item.uri
             val desc = clip.description
-            val hasImage = desc.hasMimeType("image/*") || (uri != null && context.contentResolver.getType(uri)?.startsWith("image/") == true)
+            val hasImage = desc.hasMimeType("image/*") || (uri != null && appCtx.contentResolver.getType(uri)?.startsWith("image/") == true)
             if ((wantImage || item.text == null) && hasImage && uri != null) {
-                val png = readUriAsPng(context, uri)
-                if (png != null) return@runOnMainSync "image/png" to png
+                val png = readUriAsPng(appCtx, uri)
+                if (png != null) return@runOnClipboardThreadSync "image/png" to png
             }
-            val text = item.coerceToText(context)?.toString().orEmpty()
+            val text = item.coerceToText(appCtx)?.toString().orEmpty()
             "text/plain" to text.toByteArray(Charsets.UTF_8)
         }
         return result ?: ("text/plain" to ByteArray(0))
@@ -259,11 +267,11 @@ object BridgeClipboardAndInfo {
         return type to ok
     }
 
-    private fun <T> runOnMainSync(block: () -> T): T? {
-        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+    private fun <T> runOnClipboardThreadSync(block: () -> T): T? {
+        if (Thread.currentThread() === clipboardThread) return block()
         val ref = AtomicReference<T>()
         val latch = CountDownLatch(1)
-        mainHandler.post { try { ref.set(block()) } finally { latch.countDown() } }
+        clipboardHandler.post { try { ref.set(block()) } finally { latch.countDown() } }
         latch.await(3, TimeUnit.SECONDS)
         return ref.get()
     }

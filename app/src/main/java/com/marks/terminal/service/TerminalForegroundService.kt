@@ -29,6 +29,7 @@ class TerminalForegroundService : Service() {
     private var dnsSync: NetworkDnsSync? = null
     private var proxyManager: ProxyEnvironmentManager? = null
     private var bridgeServer: AndroidBridgeServer? = null
+    private var lastSessionCount: Int = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -36,12 +37,10 @@ class TerminalForegroundService : Service() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MarkS:TerminalWakeLock").apply {
             setReferenceCounted(false)
-            acquire()
         }
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "MarkS:WifiLock")?.apply {
             setReferenceCounted(false)
-            acquire()
         }
         dnsSync = NetworkDnsSync(this).apply { start() }
         proxyManager = ProxyEnvironmentManager(this)
@@ -54,11 +53,15 @@ class TerminalForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                lastSessionCount = 0
+                updatePowerLocksForSessions(0)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_REBIND_BRIDGE -> {
+                lastSessionCount = resolveNextSessionCount(ACTION_REBIND_BRIDGE, false, 0, lastSessionCount)
+                updatePowerLocksForSessions(lastSessionCount)
                 dnsSync?.syncCurrent()
                 if (!isBridgeListening || !java.io.File(AndroidBridgeServer.socketPath(this)).exists()) {
                     bridgeServer?.stop()
@@ -69,10 +72,12 @@ class TerminalForegroundService : Service() {
                 }
             }
             else -> {
-                val count = intent?.getIntExtra(EXTRA_SESSION_COUNT, 1) ?: 1
-                val status = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "Ubuntu 26.04.1 LTS 运行中"
-                updatePowerLocksForSessions(count)
-                val notif = buildOngoingNotification(count, status)
+                val hasExtra = intent?.hasExtra(EXTRA_SESSION_COUNT) == true
+                val extraVal = if (hasExtra) intent!!.getIntExtra(EXTRA_SESSION_COUNT, lastSessionCount) else lastSessionCount
+                lastSessionCount = resolveNextSessionCount(intent?.action, hasExtra, extraVal, lastSessionCount)
+                val status = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "Ubuntu 26.04 LTS 运行中"
+                updatePowerLocksForSessions(lastSessionCount)
+                val notif = buildOngoingNotification(lastSessionCount, status)
                 if (Build.VERSION.SDK_INT >= 34) {
                     startForeground(ONGOING_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 } else {
@@ -132,11 +137,22 @@ class TerminalForegroundService : Service() {
         private const val CHANNEL_ALERTS = "marks_terminal_alerts"
         private const val ONGOING_NOTIF_ID = 1001
         private const val ACTION_UPDATE = "com.marks.terminal.ACTION_UPDATE"
-        private const val ACTION_STOP = "com.marks.terminal.ACTION_STOP"
-        private const val ACTION_REBIND_BRIDGE = "com.marks.terminal.ACTION_REBIND_BRIDGE"
+        const val ACTION_STOP = "com.marks.terminal.ACTION_STOP"
+        const val ACTION_REBIND_BRIDGE = "com.marks.terminal.ACTION_REBIND_BRIDGE"
         private const val EXTRA_SESSION_COUNT = "session_count"
         private const val EXTRA_STATUS_TEXT = "status_text"
         private val alertId = AtomicInteger(2000)
+
+        fun resolveNextSessionCount(
+            action: String?,
+            hasCountExtra: Boolean,
+            countExtra: Int,
+            currentCount: Int,
+        ): Int = when (action) {
+            ACTION_REBIND_BRIDGE -> currentCount.coerceAtLeast(0)
+            ACTION_STOP -> 0
+            else -> if (hasCountExtra) countExtra.coerceAtLeast(0) else currentCount.coerceAtLeast(0)
+        }
 
         fun ensureChannels(context: Context) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

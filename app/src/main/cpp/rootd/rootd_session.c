@@ -10,9 +10,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -20,16 +22,49 @@
 rootd_session_ref_t g_sessions[ROOTD_MAX_SESSIONS];
 static int g_next_session_id = 1;
 
-static void generate_uuid(char *out, size_t cap) {
-    uint8_t b[16];
+static uint64_t splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+static bool read_os_random(uint8_t *buf, size_t len) {
+#ifdef SYS_getrandom
+    size_t off = 0;
+    while (off < len) {
+        long r = syscall(SYS_getrandom, buf + off, len - off, 0);
+        if (r > 0) {
+            off += (size_t)r;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (off == len) return true;
+#endif
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        if (marks_read_all(fd, b, sizeof(b)) != 0) memset(b, 0x5A, sizeof(b));
-        close(fd);
-    } else {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        memcpy(b, &ts, sizeof(ts) < 16 ? sizeof(ts) : 16);
+    if (fd < 0) return false;
+    bool ok = (marks_read_all(fd, buf, len) == 0);
+    close(fd);
+    return ok;
+}
+
+void rootd_generate_uuid_ex(char *out, size_t cap, bool allow_os_random) {
+    if (!out || cap == 0) return;
+    uint8_t b[16] = {0};
+    if (!(allow_os_random && read_os_random(b, sizeof(b)))) {
+        static atomic_uint_fast64_t fallback_seq = 0;
+        uint64_t seq = (uint64_t)atomic_fetch_add(&fallback_seq, 1u) + 1ULL;
+        struct timespec ts_rt = {0}, ts_mono = {0};
+        clock_gettime(CLOCK_REALTIME, &ts_rt);
+        clock_gettime(CLOCK_MONOTONIC, &ts_mono);
+        uint64_t s1 = splitmix64(((uint64_t)ts_rt.tv_sec << 32) ^ (uint64_t)ts_rt.tv_nsec ^ seq);
+        uint64_t s2 = splitmix64(((uint64_t)ts_mono.tv_nsec << 16) ^ ((uint64_t)getpid() << 40) ^
+                                 (uint64_t)(uintptr_t)b ^ (seq * 0x517CC1B727220A95ULL));
+        memcpy(b, &s1, 8);
+        memcpy(b + 8, &s2, 8);
     }
     b[6] = (uint8_t)((b[6] & 0x0Fu) | 0x40u);
     b[8] = (uint8_t)((b[8] & 0x3Fu) | 0x80u);
@@ -37,6 +72,10 @@ static void generate_uuid(char *out, size_t cap) {
         "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+static void generate_uuid(char *out, size_t cap) {
+    rootd_generate_uuid_ex(out, cap, true);
 }
 
 static bool read_proc_ppid(pid_t pid, pid_t *ppid_out) {

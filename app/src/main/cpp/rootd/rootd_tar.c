@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define ROOTD_TAR_MAX_META_BYTES (1024u * 1024u)
+
 static uint64_t parse_tar_octal(const uint8_t *p, size_t n) {
     uint64_t v = 0;
     size_t i = 0;
@@ -25,32 +27,117 @@ static uint64_t parse_tar_octal(const uint8_t *p, size_t n) {
 }
 
 static bool sanitize_rel_path(const char *raw, char *out, size_t cap) {
-    while (*raw == '.' && raw[1] == '/') raw += 2;
+    if (!raw || !out || cap < 2) return false;
     while (*raw == '/') raw++;
-    if (strcmp(raw, ".") == 0 || *raw == '\0') {
-        snprintf(out, cap, ".");
+    while (raw[0] == '.' && raw[1] == '/') {
+        raw += 2;
+        while (*raw == '/') raw++;
+    }
+
+    size_t out_len = 0;
+    const char *p = raw;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t slen = slash ? (size_t)(slash - p) : strlen(p);
+
+        if (slen == 1 && p[0] == '.') {
+            p += slen;
+            continue;
+        }
+        if (slen == 2 && p[0] == '.' && p[1] == '.') {
+            return false;
+        }
+        size_t need = (out_len > 0 ? 1u : 0u) + slen;
+        if (out_len + need >= cap) return false;
+        if (out_len > 0) out[out_len++] = '/';
+        memcpy(out + out_len, p, slen);
+        out_len += slen;
+        p += slen;
+    }
+
+    if (out_len == 0) {
+        out[0] = '.';
+        out[1] = '\0';
         return true;
     }
-    const char *s = raw;
-    while (*s) {
-        if (s[0] == '.' && s[1] == '.' && (s[2] == '/' || s[2] == '\0')) return false;
-        const char *slash = strchr(s, '/');
-        if (!slash) break;
-        s = slash + 1;
-    }
-    snprintf(out, cap, "%s", raw);
-    size_t l = strlen(out);
-    while (l > 1 && out[l - 1] == '/') out[--l] = '\0';
+    out[out_len] = '\0';
     return true;
 }
 
-static void ensure_parent_dir(const char *path) {
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", path);
-    char *slash = strrchr(tmp, '/');
-    if (slash && slash != tmp) {
-        *slash = '\0';
-        rootd_mkdir_p(tmp, 0755);
+static bool validate_symlink_target(const char *rel_entry, const char *link_target) {
+    if (!rel_entry || !link_target || !*link_target) return false;
+    if (strcmp(rel_entry, ".") == 0) return false;
+    // Allow in-chroot absolute symlinks (never traversed during extraction).
+    if (link_target[0] == '/') return true;
+
+    int depth = 0;
+    for (const char *q = rel_entry; *q; q++) {
+        if (*q == '/') depth++;
+    }
+
+    const char *p = link_target;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t slen = slash ? (size_t)(slash - p) : strlen(p);
+        if (slen == 1 && p[0] == '.') {
+            // stays at current depth
+        } else if (slen == 2 && p[0] == '.' && p[1] == '.') {
+            depth--;
+            if (depth < 0) return false;
+        } else {
+            depth++;
+        }
+        p += slen;
+    }
+    return true;
+}
+
+static int open_parent_dir_nosym(int dest_fd, const char *rel, bool create_missing,
+                                 char *leaf_out, size_t leaf_cap) {
+    if (dest_fd < 0 || !rel || !*rel || strcmp(rel, ".") == 0 || !leaf_out || leaf_cap < 2) {
+        return -1;
+    }
+
+    int cur_fd = dest_fd;
+    const char *p = rel;
+    while (1) {
+        const char *slash = strchr(p, '/');
+        if (!slash) {
+            size_t llen = strlen(p);
+            if (llen == 0 || llen >= leaf_cap || strcmp(p, ".") == 0 || strcmp(p, "..") == 0) {
+                if (cur_fd != dest_fd) close(cur_fd);
+                return -1;
+            }
+            memcpy(leaf_out, p, llen + 1);
+            return cur_fd;
+        }
+        size_t clen = (size_t)(slash - p);
+        if (clen == 0 || clen >= PATH_MAX) {
+            if (cur_fd != dest_fd) close(cur_fd);
+            return -1;
+        }
+        char comp[PATH_MAX];
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
+            if (cur_fd != dest_fd) close(cur_fd);
+            return -1;
+        }
+        if (create_missing) {
+            if (mkdirat(cur_fd, comp, 0755) < 0 && errno != EEXIST) {
+                if (cur_fd != dest_fd) close(cur_fd);
+                return -1;
+            }
+        }
+        int next_fd = openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (cur_fd != dest_fd) close(cur_fd);
+        if (next_fd < 0) return -1;
+        cur_fd = next_fd;
+        p = slash + 1;
     }
 }
 
@@ -87,12 +174,17 @@ static void parse_pax_records(char *meta, char **pax_path, char **pax_link) {
     }
 }
 
-static int extract_regular_file(int in_fd, const char *full, uint64_t size,
+static int extract_regular_file(int in_fd, int dest_fd, const char *rel, uint64_t size,
                                 uid_t uid, gid_t gid, mode_t mode) {
-    ensure_parent_dir(full);
-    unlink(full);
-    int ofd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    char leaf[PATH_MAX];
+    int pfd = open_parent_dir_nosym(dest_fd, rel, true, leaf, sizeof(leaf));
+    if (pfd < 0) return -1;
+
+    (void)unlinkat(pfd, leaf, 0);
+    int ofd = openat(pfd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (pfd != dest_fd) close(pfd);
     if (ofd < 0) return -1;
+
     uint64_t rem = size;
     uint8_t fbuf[32768];
     int rc = 0;
@@ -123,6 +215,12 @@ int rootd_extract_tar_cmd(const char *tar_src, const char *dest_dir) {
         if (in_fd != STDIN_FILENO) close(in_fd);
         return 1;
     }
+    int dest_fd = open(dest_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dest_fd < 0) {
+        fprintf(stderr, "extract-tar: opendir %s: %s\n", dest_dir, strerror(errno));
+        if (in_fd != STDIN_FILENO) close(in_fd);
+        return 1;
+    }
 
     char *pax_path = NULL, *pax_link = NULL;
     char *gnu_name = NULL, *gnu_link = NULL;
@@ -148,6 +246,12 @@ int rootd_extract_tar_cmd(const char *tar_src, const char *dest_dir) {
         size_t pad = (512u - (size_t)(size % 512u)) % 512u;
 
         if (type == 'L' || type == 'K' || type == 'x' || type == 'g') {
+            if (size > ROOTD_TAR_MAX_META_BYTES) {
+                fprintf(stderr, "extract-tar: extended header too large (%llu bytes)\n",
+                        (unsigned long long)size);
+                rc = 1;
+                break;
+            }
             char *meta = malloc((size_t)size + 1u);
             if (!meta || (size > 0 && marks_read_all(in_fd, meta, (size_t)size) != 0) ||
                 (pad > 0 && skip_bytes(in_fd, pad) != 0)) {
@@ -164,47 +268,118 @@ int rootd_extract_tar_cmd(const char *tar_src, const char *dest_dir) {
         }
 
         char name_buf[PATH_MAX], link_buf[PATH_MAX];
-        if (pax_path) snprintf(name_buf, sizeof(name_buf), "%s", pax_path);
-        else if (gnu_name) snprintf(name_buf, sizeof(name_buf), "%s", gnu_name);
+        int nret = 0, lret = 0;
+        if (pax_path) nret = snprintf(name_buf, sizeof(name_buf), "%s", pax_path);
+        else if (gnu_name) nret = snprintf(name_buf, sizeof(name_buf), "%s", gnu_name);
         else {
             char npart[101], ppart[156];
             memcpy(npart, blk, 100); npart[100] = '\0';
             memcpy(ppart, blk + 345, 155); ppart[155] = '\0';
-            if (ppart[0]) snprintf(name_buf, sizeof(name_buf), "%s/%s", ppart, npart);
-            else snprintf(name_buf, sizeof(name_buf), "%s", npart);
+            if (ppart[0]) nret = snprintf(name_buf, sizeof(name_buf), "%s/%s", ppart, npart);
+            else nret = snprintf(name_buf, sizeof(name_buf), "%s", npart);
         }
-        if (pax_link) snprintf(link_buf, sizeof(link_buf), "%s", pax_link);
-        else if (gnu_link) snprintf(link_buf, sizeof(link_buf), "%s", gnu_link);
-        else { memcpy(link_buf, blk + 157, 100); link_buf[100] = '\0'; }
+        if (pax_link) lret = snprintf(link_buf, sizeof(link_buf), "%s", pax_link);
+        else if (gnu_link) lret = snprintf(link_buf, sizeof(link_buf), "%s", gnu_link);
+        else { memcpy(link_buf, blk + 157, 100); link_buf[100] = '\0'; lret = (int)strlen(link_buf); }
 
         free(pax_path); pax_path = NULL;
         free(pax_link); pax_link = NULL;
         free(gnu_name); gnu_name = NULL;
         free(gnu_link); gnu_link = NULL;
 
-        char rel[PATH_MAX], full[PATH_MAX];
-        if (!sanitize_rel_path(name_buf, rel, sizeof(rel))) { rc = 1; break; }
-        if (strcmp(rel, ".") == 0) snprintf(full, sizeof(full), "%s", dest_dir);
-        else snprintf(full, sizeof(full), "%s/%s", dest_dir, rel);
+        if (nret < 0 || (size_t)nret >= sizeof(name_buf) ||
+            lret < 0 || (size_t)lret >= sizeof(link_buf)) {
+            fprintf(stderr, "extract-tar: path or linkname exceeds PATH_MAX\n");
+            rc = 1;
+            break;
+        }
+
+        char rel[PATH_MAX];
+        if (!sanitize_rel_path(name_buf, rel, sizeof(rel))) {
+            fprintf(stderr, "extract-tar: invalid path '%s'\n", name_buf);
+            rc = 1;
+            break;
+        }
 
         if (type == '5') {
-            rootd_mkdir_p(full, 0755);
-            (void)lchown(full, uid, gid);
-            (void)chmod(full, mode);
-        } else if (type == '2') {
-            ensure_parent_dir(full);
-            unlink(full);
-            if (symlink(link_buf, full) == 0) (void)lchown(full, uid, gid);
-        } else if (type == '1') {
-            char lrel[PATH_MAX], lfull[PATH_MAX];
-            if (sanitize_rel_path(link_buf, lrel, sizeof(lrel))) {
-                snprintf(lfull, sizeof(lfull), "%s/%s", dest_dir, lrel);
-                ensure_parent_dir(full);
-                unlink(full);
-                (void)link(lfull, full);
+            if (strcmp(rel, ".") == 0) {
+                (void)fchown(dest_fd, uid, gid);
+                (void)fchmod(dest_fd, mode);
+            } else {
+                char leaf[PATH_MAX];
+                int pfd = open_parent_dir_nosym(dest_fd, rel, true, leaf, sizeof(leaf));
+                if (pfd < 0) { rc = 1; break; }
+                if (mkdirat(pfd, leaf, 0755) < 0 && errno != EEXIST) {
+                    if (pfd != dest_fd) close(pfd);
+                    rc = 1;
+                    break;
+                }
+                int dfd = openat(pfd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (pfd != dest_fd) close(pfd);
+                if (dfd < 0) {
+                    fprintf(stderr, "extract-tar: refuse non-dir/symlink '%s'\n", rel);
+                    rc = 1;
+                    break;
+                }
+                (void)fchown(dfd, uid, gid);
+                (void)fchmod(dfd, mode);
+                close(dfd);
             }
+        } else if (type == '2') {
+            if (!validate_symlink_target(rel, link_buf)) {
+                fprintf(stderr, "extract-tar: unsafe symlink '%s' -> '%s'\n", rel, link_buf);
+                rc = 1;
+                break;
+            }
+            char leaf[PATH_MAX];
+            int pfd = open_parent_dir_nosym(dest_fd, rel, true, leaf, sizeof(leaf));
+            if (pfd < 0) { rc = 1; break; }
+            (void)unlinkat(pfd, leaf, 0);
+            if (symlinkat(link_buf, pfd, leaf) < 0) {
+                if (pfd != dest_fd) close(pfd);
+                rc = 1;
+                break;
+            }
+            (void)fchownat(pfd, leaf, uid, gid, AT_SYMLINK_NOFOLLOW);
+            if (pfd != dest_fd) close(pfd);
+        } else if (type == '1') {
+            char lrel[PATH_MAX];
+            if (!sanitize_rel_path(link_buf, lrel, sizeof(lrel)) || strcmp(lrel, ".") == 0) {
+                fprintf(stderr, "extract-tar: invalid hardlink target '%s'\n", link_buf);
+                rc = 1;
+                break;
+            }
+            char src_leaf[PATH_MAX], dst_leaf[PATH_MAX];
+            int src_pfd = open_parent_dir_nosym(dest_fd, lrel, false, src_leaf, sizeof(src_leaf));
+            if (src_pfd < 0) {
+                fprintf(stderr, "extract-tar: unsafe/missing hardlink source '%s'\n", lrel);
+                rc = 1;
+                break;
+            }
+            struct stat st;
+            if (fstatat(src_pfd, src_leaf, &st, AT_SYMLINK_NOFOLLOW) < 0 ||
+                S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode)) {
+                if (src_pfd != dest_fd) close(src_pfd);
+                fprintf(stderr, "extract-tar: refuse hardlink to symlink/dir '%s'\n", lrel);
+                rc = 1;
+                break;
+            }
+            int dst_pfd = open_parent_dir_nosym(dest_fd, rel, true, dst_leaf, sizeof(dst_leaf));
+            if (dst_pfd < 0) {
+                if (src_pfd != dest_fd) close(src_pfd);
+                rc = 1;
+                break;
+            }
+            (void)unlinkat(dst_pfd, dst_leaf, 0);
+            int lrc = linkat(src_pfd, src_leaf, dst_pfd, dst_leaf, 0);
+            if (src_pfd != dest_fd) close(src_pfd);
+            if (dst_pfd != dest_fd) close(dst_pfd);
+            if (lrc < 0) { rc = 1; break; }
         } else if (type == '0' || type == '\0') {
-            if (extract_regular_file(in_fd, full, size, uid, gid, mode) < 0) { rc = 1; break; }
+            if (extract_regular_file(in_fd, dest_fd, rel, size, uid, gid, mode) < 0) {
+                rc = 1;
+                break;
+            }
         } else if (size > 0) {
             if (skip_bytes(in_fd, size) < 0) { rc = 1; break; }
         }
@@ -212,6 +387,7 @@ int rootd_extract_tar_cmd(const char *tar_src, const char *dest_dir) {
     }
 
     free(pax_path); free(pax_link); free(gnu_name); free(gnu_link);
+    close(dest_fd);
     if (in_fd != STDIN_FILENO) close(in_fd);
     return rc;
 }

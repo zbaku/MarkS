@@ -50,53 +50,141 @@ static void bind_if_exists(const char *src, const char *dst_rel, bool readonly) 
     }
 }
 
-static void copy_file_preserve(const char *src, const char *dst, mode_t mode, uid_t uid, gid_t gid) {
+static int copy_file_preserve(const char *src, const char *dst, mode_t mode, uid_t uid, gid_t gid) {
     int ifd = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (ifd < 0) return;
+    if (ifd < 0) return -1;
     int ofd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode & 07777);
-    if (ofd >= 0) {
-        uint8_t buf[16384];
-        ssize_t n;
-        while ((n = read(ifd, buf, sizeof(buf))) > 0) {
-            if (marks_write_all(ofd, buf, (size_t)n) < 0) break;
+    if (ofd < 0) {
+        close(ifd);
+        return -1;
+    }
+    uint8_t buf[16384];
+    ssize_t n;
+    int rc = 0;
+    while ((n = read(ifd, buf, sizeof(buf))) > 0) {
+        if (marks_write_all(ofd, buf, (size_t)n) < 0) {
+            rc = -1;
+            break;
         }
+    }
+    if (n < 0) rc = -1;
+    if (rc == 0) {
         (void)fchown(ofd, uid, gid);
         (void)fchmod(ofd, mode & 07777);
-        close(ofd);
     }
+    if (close(ofd) < 0) rc = -1;
     close(ifd);
+    return rc;
 }
 
-static void copy_dir_tree(const char *src_dir, const char *dst_dir, int depth) {
-    if (depth > 16) return;
+static int copy_dir_tree(const char *src_dir, const char *dst_dir, int depth) {
+    if (depth > 16) return -1;
     DIR *d = opendir(src_dir);
-    if (!d) return;
-    rootd_mkdir_p(dst_dir, 0755);
+    if (!d) return -1;
+    if (rootd_mkdir_p(dst_dir, 0755) < 0) {
+        closedir(d);
+        return -1;
+    }
     struct dirent *de;
+    int rc = 0;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char sp[PATH_MAX], dp[PATH_MAX];
-        snprintf(sp, sizeof(sp), "%s/%s", src_dir, de->d_name);
-        snprintf(dp, sizeof(dp), "%s/%s", dst_dir, de->d_name);
+        int sn = snprintf(sp, sizeof(sp), "%s/%s", src_dir, de->d_name);
+        int dn = snprintf(dp, sizeof(dp), "%s/%s", dst_dir, de->d_name);
+        if (sn < 0 || (size_t)sn >= sizeof(sp) || dn < 0 || (size_t)dn >= sizeof(dp)) {
+            rc = -1;
+            break;
+        }
         struct stat st;
-        if (lstat(sp, &st) != 0) continue;
+        if (lstat(sp, &st) != 0) {
+            rc = -1;
+            break;
+        }
         if (S_ISDIR(st.st_mode)) {
-            rootd_mkdir_p(dp, st.st_mode & 07777);
+            if (rootd_mkdir_p(dp, st.st_mode & 07777) < 0) {
+                rc = -1;
+                break;
+            }
             (void)lchown(dp, st.st_uid, st.st_gid);
-            copy_dir_tree(sp, dp, depth + 1);
+            if (copy_dir_tree(sp, dp, depth + 1) < 0) {
+                rc = -1;
+                break;
+            }
         } else if (S_ISLNK(st.st_mode)) {
             char target[PATH_MAX];
             ssize_t ln = readlink(sp, target, sizeof(target) - 1);
-            if (ln > 0) {
-                target[ln] = '\0';
-                unlink(dp);
-                if (symlink(target, dp) == 0) (void)lchown(dp, st.st_uid, st.st_gid);
+            if (ln <= 0) {
+                rc = -1;
+                break;
             }
+            target[ln] = '\0';
+            unlink(dp);
+            if (symlink(target, dp) != 0) {
+                rc = -1;
+                break;
+            }
+            (void)lchown(dp, st.st_uid, st.st_gid);
         } else if (S_ISREG(st.st_mode)) {
-            copy_file_preserve(sp, dp, st.st_mode, st.st_uid, st.st_gid);
+            if (copy_file_preserve(sp, dp, st.st_mode, st.st_uid, st.st_gid) < 0) {
+                rc = -1;
+                break;
+            }
         }
     }
     closedir(d);
+    return rc;
+}
+
+static int remove_dir_tree(const char *path, int depth) {
+    if (depth > 32) return -1;
+    struct stat st;
+    if (lstat(path, &st) != 0) return (errno == ENOENT) ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(path);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *de;
+    int rc = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char child[PATH_MAX];
+        int cn = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (cn < 0 || (size_t)cn >= sizeof(child) || remove_dir_tree(child, depth + 1) != 0) {
+            rc = -1;
+        }
+    }
+    closedir(d);
+    if (rc == 0 && rmdir(path) != 0 && errno != ENOENT) rc = -1;
+    return rc;
+}
+
+static void recover_interrupted_persist(void) {
+    char prev_path[PATH_MAX], journal_path[PATH_MAX];
+    int pn = snprintf(prev_path, sizeof(prev_path), "%s/persist.prev", g_files_dir);
+    int jn = snprintf(journal_path, sizeof(journal_path), "%s/persist.restore-in-progress", g_files_dir);
+    if (pn < 0 || (size_t)pn >= sizeof(prev_path) ||
+        jn < 0 || (size_t)jn >= sizeof(journal_path)) {
+        return;
+    }
+    struct stat prev_st, persist_st;
+    bool has_prev = (lstat(prev_path, &prev_st) == 0);
+    bool has_persist = (lstat(g_persist_dir, &persist_st) == 0);
+    bool has_journal = (access(journal_path, F_OK) == 0);
+    if (has_prev && (!has_persist || has_journal)) {
+        fprintf(stderr, "rootd_mount: recovering interrupted persist swap from %s\n", prev_path);
+        if (has_persist && remove_dir_tree(g_persist_dir, 0) != 0) {
+            fprintf(stderr, "rootd_mount: failed removing partial %s during recovery\n", g_persist_dir);
+            return;
+        }
+        if (rename(prev_path, g_persist_dir) == 0) {
+            unlink(journal_path);
+        } else {
+            fprintf(stderr, "rootd_mount: rename %s -> %s failed: %s\n",
+                    prev_path, g_persist_dir, strerror(errno));
+        }
+    } else if (has_journal && !has_prev) {
+        unlink(journal_path);
+    }
 }
 
 static void seed_and_bind_persist(const char *rel_in_rootfs, const char *persist_name, mode_t mode) {
@@ -108,9 +196,15 @@ static void seed_and_bind_persist(const char *rel_in_rootfs, const char *persist
     rootd_mkdir_p(persist_path, mode);
     rootd_mkdir_p(rootfs_target, mode);
     if (access(marker, F_OK) != 0) {
-        copy_dir_tree(rootfs_target, persist_path, 0);
-        int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (fd >= 0) close(fd);
+        if (copy_dir_tree(rootfs_target, persist_path, 0) == 0) {
+            int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (fd >= 0) close(fd);
+            else fprintf(stderr, "rootd_mount: create marker %s failed: %s\n", marker, strerror(errno));
+        } else {
+            fprintf(stderr, "rootd_mount: seed %s -> %s failed; skipping .marks-seeded\n",
+                    rootfs_target, persist_path);
+            unlink(marker);
+        }
     }
     if (mount(persist_path, rootfs_target, NULL, MS_BIND | MS_REC, NULL) != 0) {
         fprintf(stderr, "rootd_mount: bind persist %s failed: %s\n", rel_in_rootfs, strerror(errno));
@@ -205,6 +299,7 @@ static int setup_container_mounts(void) {
     bind_if_exists("/dev/socket", "/dev/socket", false);
 
     // Layered user persistence directories (preserved across base rootfs rebuilds)
+    recover_interrupted_persist();
     seed_and_bind_persist("/root", "root", 0700);
     seed_and_bind_persist("/home", "home", 0755);
     seed_and_bind_persist("/usr/local", "usr_local", 0755);

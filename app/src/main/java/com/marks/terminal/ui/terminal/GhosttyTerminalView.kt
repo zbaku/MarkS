@@ -28,8 +28,40 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
+ * Tracks the last PTY (sessionId, cols, rows) explicitly acknowledged with "OK" by marks-pty,
+ * independent of the local libghostty-vt viewport dimensions.
+ */
+internal class PtySyncTracker {
+    var syncedSessionId: Int = -1
+        private set
+    var syncedCols: Int = 0
+        private set
+    var syncedRows: Int = 0
+        private set
+
+    fun invalidate() {
+        syncedSessionId = -1
+        syncedCols = 0
+        syncedRows = 0
+    }
+
+    fun markSynced(sessionId: Int, cols: Int, rows: Int) {
+        if (sessionId <= 0 || cols <= 0 || rows <= 0) return
+        syncedSessionId = sessionId
+        syncedCols = cols
+        syncedRows = rows
+    }
+
+    fun isOutOfSync(sessionId: Int?, wantCols: Int, wantRows: Int): Boolean {
+        val sid = sessionId ?: return false
+        if (sid <= 0 || wantCols <= 0 || wantRows <= 0) return false
+        return sid != syncedSessionId || wantCols != syncedCols || wantRows != syncedRows
+    }
+}
+
+/**
  * Modular terminal View shell owning font metrics, WindowInsetsAnimationCompat
- * 80ms debounced resize, left-edge gesture exclusion, and collaborator delegation.
+ * debounced resize, left-edge gesture exclusion, and collaborator delegation.
  */
 class GhosttyTerminalView @JvmOverloads constructor(
     context: Context,
@@ -47,19 +79,32 @@ class GhosttyTerminalView @JvmOverloads constructor(
     var onScrolledOffBottomChanged: ((Boolean) -> Unit)? = null
     var onSearchShortcut: (() -> Unit)? = null
     var onJumpToBottomShortcut: (() -> Unit)? = null
+    var onCopyText: ((String) -> Unit)? = null
+    var onPasteClipboard: (() -> Unit)? = null
+    var onWriteError: ((String) -> Unit)? = null
 
     private var session: GhosttySession? = null
     private var snapshot: TerminalSnapshot? = null
+    @Volatile
+    private var vtDirty: Boolean = true
+    private var snapshotVersion: Long = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var fontSizeSp = 13.0f
+    private var fontSizeSp = DEFAULT_FONT_SIZE_SP
     private var cellWidth = 18f
     private var cellHeight = 36f
     private var baselineOffset = 28f
     private var cols = 80
     private var rows = 24
+    private var hasMeasuredGrid = false
+    private val ptySyncTracker = PtySyncTracker()
+    private val activeImeAnimations = mutableSetOf<WindowInsetsAnimationCompat>()
+    private val isImeAnimating: Boolean
+        get() = activeImeAnimations.isNotEmpty()
+    private var imeAnimWatchdogRunnable: Runnable? = null
+    private var imeSettleResizeRunnable: Runnable? = null
     private var pendingResizeRunnable: Runnable? = null
-    private var imeAnimating = false
+    private var pendingPtyResizeRunnable: Runnable? = null
     private val exclusionRects = listOf(Rect())
     private var searchHighlights: IntArray? = null
     private var lastScrolledOffBottom = false
@@ -78,12 +123,14 @@ class GhosttyTerminalView @JvmOverloads constructor(
     val hardwareKeyboard: HardwareKeyboardController = HardwareKeyboardController(
         sendKey = { action, gk, mods, cp, utf ->
             val s = session ?: return@HardwareKeyboardController false
+            imeBridge.markExternalInput()
             val ok = s.sendKey(action, gk, mods, cp, utf)
             s.scrollToBottom()
             ok
         },
         sendText = { txt ->
             session?.let { s ->
+                imeBridge.markExternalInput()
                 s.writeBytes(txt.toByteArray(Charsets.UTF_8))
                 s.scrollToBottom()
             }
@@ -104,6 +151,26 @@ class GhosttyTerminalView @JvmOverloads constructor(
         hardwareKeyboard = hardwareKeyboard,
         onInvalidate = { invalidate() },
         onStickyChanged = { c, a -> onStickyModifiersChanged?.invoke(c, a) },
+        getSnapshot = { snapshot },
+        getSelectionAnchor = { selection.anchor },
+        onSelectRange = { sc, sr, ec, er ->
+            vtDirty = true
+            session?.selectRange(sc, sr, ec, er)
+            refreshFrame(forceFull = true)
+        },
+        onSelectAllFallback = { selectAllVisible() },
+        onClearSelection = {
+            vtDirty = true
+            selection.clear(session)
+            refreshFrame(forceFull = true)
+        },
+        onCopyText = { onCopyText?.invoke(it) },
+        onPasteClipboard = { onPasteClipboard?.invoke() },
+        onRefreshFrame = {
+            vtDirty = true
+            refreshFrame(forceFull = true)
+        },
+        onWriteFailed = { msg -> mainHandler.post { onWriteError?.invoke(msg) } },
     )
 
     private val gestureController = TerminalGestureController(
@@ -118,13 +185,34 @@ class GhosttyTerminalView @JvmOverloads constructor(
         setFontSizeSp = { sp, defer -> setFontSizeSp(sp, defer) },
         onScaleEnded = { scheduleDebouncedResize() },
         getStickyMods = { imeBridge.translator.currentMods() },
-        onShowKeyboard = { imeBridge.showSoftKeyboard() },
+        onShowKeyboard = { showSoftKeyboard() },
         onOpenDrawer = { onRequestOpenDrawer?.invoke() },
         onDrawerDragDelta = { dx -> onDrawerDragDelta?.invoke(dx) },
         onDrawerDragFinished = { open -> onDrawerDragFinished?.invoke(open) },
         onRefreshFrame = { force -> refreshFrame(force) },
         onScrolledOffChanged = { off -> notifyScrolledOffIfChanged(off) },
+        getGridOriginY = { currentTotalGridY() },
+        onSelectionCleared = { imeBridge.clearImeSelection() },
+        onDirectCursorMove = { targetOffset, textLen -> imeBridge.notifyDirectCursorMove(targetOffset, textLen) },
     )
+
+    private fun currentGridOriginY(): Float = TerminalCanvasRenderer.computeGridOriginY(snapshot, height, cellHeight)
+
+    private fun currentTotalGridY(): Float {
+        val originY = currentGridOriginY()
+        val snap = snapshot ?: return originY
+        val shiftY = TerminalCanvasRenderer.computeCursorAnchorShiftY(
+            snapRows = snap.rows,
+            cursorY = snap.cursorY,
+            isAltScreen = snap.isAltScreen,
+            isScrolledOffBottom = snap.isScrolledOffBottom,
+            hasSelection = selection.anchor.hasSelection,
+            viewHeight = height,
+            cellH = cellHeight,
+            gridOriginY = originY,
+        )
+        return originY + shiftY
+    }
 
     init {
         isFocusable = true
@@ -134,43 +222,148 @@ class GhosttyTerminalView @JvmOverloads constructor(
             this,
             object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
                 override fun onPrepare(animation: WindowInsetsAnimationCompat) {
-                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) imeAnimating = true
+                    beginImeAnimation(animation)
                 }
-                override fun onProgress(insets: WindowInsetsCompat, running: MutableList<WindowInsetsAnimationCompat>) = insets
+
+                override fun onStart(
+                    animation: WindowInsetsAnimationCompat,
+                    bounds: WindowInsetsAnimationCompat.BoundsCompat,
+                ): WindowInsetsAnimationCompat.BoundsCompat {
+                    beginImeAnimation(animation)
+                    return bounds
+                }
+
+                override fun onProgress(
+                    insets: WindowInsetsCompat,
+                    runningAnimations: MutableList<WindowInsetsAnimationCompat>,
+                ) = insets
+
                 override fun onEnd(animation: WindowInsetsAnimationCompat) {
-                    if ((animation.typeMask and WindowInsetsCompat.Type.ime()) != 0) {
-                        imeAnimating = false
-                        scheduleDebouncedResize()
-                    }
+                    endImeAnimation(animation)
                 }
             },
         )
     }
 
+    private fun beginImeAnimation(animation: WindowInsetsAnimationCompat) {
+        if ((animation.typeMask and WindowInsetsCompat.Type.ime()) == 0) return
+        activeImeAnimations.add(animation)
+        imeSettleResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        imeSettleResizeRunnable = null
+        pendingResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingResizeRunnable = null
+        pendingPtyResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPtyResizeRunnable = null
+        imeAnimWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        val wd = Runnable {
+            imeAnimWatchdogRunnable = null
+            if (activeImeAnimations.isNotEmpty()) {
+                activeImeAnimations.clear()
+                applyResizeNow(forceSessionResize = false, notifyPtyNow = true)
+            }
+        }
+        imeAnimWatchdogRunnable = wd
+        mainHandler.postDelayed(wd, 600L)
+    }
+
+    private fun endImeAnimation(animation: WindowInsetsAnimationCompat) {
+        if ((animation.typeMask and WindowInsetsCompat.Type.ime()) == 0) return
+        activeImeAnimations.remove(animation)
+        if (activeImeAnimations.isEmpty()) {
+            imeAnimWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+            imeAnimWatchdogRunnable = null
+            imeSettleResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+            val settle = Runnable {
+                imeSettleResizeRunnable = null
+                if (!isImeAnimating) {
+                    applyResizeNow(forceSessionResize = false, notifyPtyNow = true)
+                }
+            }
+            imeSettleResizeRunnable = settle
+            mainHandler.postDelayed(settle, 32L)
+        }
+    }
+
+    fun markPtySizeSynced(sessionId: Int, syncedCols: Int, syncedRows: Int) {
+        if (session?.sessionId == sessionId) {
+            ptySyncTracker.markSynced(sessionId, syncedCols, syncedRows)
+        }
+    }
+
+    private fun isPtyOutOfSync(wantCols: Int, wantRows: Int): Boolean =
+        ptySyncTracker.isOutOfSync(session?.sessionId, wantCols, wantRows)
+
+    override fun onDetachedFromWindow() {
+        imeAnimWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        imeAnimWatchdogRunnable = null
+        imeSettleResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        imeSettleResizeRunnable = null
+        activeImeAnimations.clear()
+        pendingResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingResizeRunnable = null
+        pendingPtyResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPtyResizeRunnable = null
+        renderer.discardRenderCache()
+        super.onDetachedFromWindow()
+    }
+
     fun attachSession(newSession: GhosttySession?) {
         session?.onDirty = null
         session = newSession
+        ptySyncTracker.invalidate()
+        renderer.invalidateRenderCache()
+        vtDirty = true
+        var snapshotUpdated = false
         if (newSession != null) {
-            newSession.onDirty = { postInvalidateOnAnimation() }
-            if (cols > 0 && rows > 0) {
-                newSession.resize(cols, rows, cellWidth.roundToInt(), cellHeight.roundToInt())
-                onTerminalResize?.invoke(cols, rows, cellWidth.roundToInt(), cellHeight.roundToInt())
+            newSession.onDirty = {
+                vtDirty = true
+                postInvalidateOnAnimation()
             }
-            snapshot = newSession.updateSnapshot(forceFull = true)
+            if (width > 0 && height > 0) {
+                applyResizeNow(forceSessionResize = true, notifyPtyNow = true)
+            }
+            vtDirty = false
+            val updated = newSession.updateSnapshot(forceFull = true)
+            if (updated != null) {
+                snapshot = updated
+                snapshotVersion++
+                snapshotUpdated = true
+            }
         } else {
             snapshot = null
+            snapshotVersion++
         }
-        selection.refreshAnchor(snapshot, cellWidth, cellHeight)
+        if (snapshotUpdated || selection.isActive || selection.anchor.hasSelection) {
+            selection.refreshAnchor(snapshot, cellWidth, cellHeight, currentGridOriginY())
+        }
         notifyScrolledOffIfChanged(snapshot?.isScrolledOffBottom == true)
         postInvalidateOnAnimation()
     }
 
+    fun currentSession(): GhosttySession? = session
+
+    private fun shouldSyncImeSelection(): Boolean {
+        if (isImeAnimating) return false
+        if (imeBridge.composingText.isNotEmpty()) return true
+        return ViewCompat.getRootWindowInsets(this)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+    }
+
     fun refreshFrame(forceFull: Boolean = false) {
         val s = session ?: return
+        vtDirty = false
         val updated = s.updateSnapshot(forceFull)
-        if (updated != null) snapshot = updated
-        selection.refreshAnchor(snapshot, cellWidth, cellHeight)
+        val snapshotUpdated = updated != null
+        if (updated != null) {
+            snapshot = updated
+            snapshotVersion++
+        }
+        if (snapshotUpdated || selection.isActive || selection.anchor.hasSelection) {
+            selection.refreshAnchor(snapshot, cellWidth, cellHeight, currentGridOriginY())
+        }
         notifyScrolledOffIfChanged(snapshot?.isScrolledOffBottom == true)
+        if (snapshotUpdated && shouldSyncImeSelection()) {
+            imeBridge.syncSelectionState(snapshot)
+        }
         invalidate()
     }
 
@@ -182,10 +375,11 @@ class GhosttyTerminalView @JvmOverloads constructor(
     fun setFontSizeSp(sp: Float) = setFontSizeSp(sp, deferResize = false)
 
     private fun setFontSizeSp(sp: Float, deferResize: Boolean) {
-        val clamped = sp.coerceIn(10f, 20f)
+        val clamped = sp.coerceIn(MIN_FONT_SIZE_SP, MAX_FONT_SIZE_SP)
         if (abs(clamped - fontSizeSp) < 0.05f) return
         fontSizeSp = clamped
         updateFontMetrics()
+        renderer.invalidateRenderCache()
         onFontSizeChanged?.invoke(fontSizeSp)
         if (!deferResize && !gestureController.isScaling) scheduleDebouncedResize()
         invalidate()
@@ -201,29 +395,52 @@ class GhosttyTerminalView @JvmOverloads constructor(
     }
 
     fun setDebugSelectionPreview(enabled: Boolean) {
-        selection.setDebugPreview(snapshot, cols, rows, cellWidth, cellHeight, enabled)
+        selection.setDebugPreview(snapshot, cols, rows, cellWidth, cellHeight, enabled, currentGridOriginY())
         invalidate()
     }
 
     fun selectAllVisible() {
-        selection.selectAll(session, cols, rows, cellWidth, cellHeight, height)
+        vtDirty = true
+        selection.selectAll(session, cols, rows, cellWidth, cellHeight, height, snapshot)
         refreshFrame(forceFull = true)
     }
 
     fun clearSelection() {
+        vtDirty = true
+        imeBridge.clearImeSelection()
         selection.clear(session)
         refreshFrame(forceFull = true)
     }
 
+    fun cutSelection(): Boolean = imeBridge.deleteActiveSelection(copyToClipboard = true)
+    fun deleteSelection(): Boolean = imeBridge.deleteActiveSelection(copyToClipboard = false)
+
     fun getSelectedText(): String? = selection.getSelectedText(session)
 
     fun scrollToBottom() {
+        vtDirty = true
         session?.scrollToBottom()
         refreshFrame(forceFull = true)
     }
 
-    fun toggleSoftKeyboard() = imeBridge.toggleSoftKeyboard()
-    fun showSoftKeyboard() = imeBridge.showSoftKeyboard()
+    fun toggleSoftKeyboard() {
+        if (lastScrolledOffBottom) {
+            session?.scrollToBottom()
+            vtDirty = true
+            refreshFrame(forceFull = false)
+        }
+        imeBridge.toggleSoftKeyboard()
+    }
+
+    fun showSoftKeyboard() {
+        if (lastScrolledOffBottom) {
+            session?.scrollToBottom()
+            vtDirty = true
+            refreshFrame(forceFull = false)
+        }
+        imeBridge.showSoftKeyboard()
+    }
+
     fun hideSoftKeyboard() = imeBridge.hideSoftKeyboard()
 
     private fun updateFontMetrics() {
@@ -238,7 +455,18 @@ class GhosttyTerminalView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        scheduleDebouncedResize()
+        if (w <= 0 || h <= 0) return
+        if (!hasMeasuredGrid) {
+            applyResizeNow(forceSessionResize = true, notifyPtyNow = true)
+            return
+        }
+        if (selection.isActive || selection.anchor.hasSelection) {
+            selection.refreshAnchor(snapshot, cellWidth, cellHeight, currentGridOriginY())
+        }
+        if (!isImeAnimating && !gestureController.isScaling) {
+            scheduleDebouncedResize(delayMs = 96L)
+        }
+        invalidate()
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -252,23 +480,51 @@ class GhosttyTerminalView @JvmOverloads constructor(
         systemGestureExclusionRects = exclusionRects
     }
 
-    private fun scheduleDebouncedResize() {
+    private fun applyResizeNow(forceSessionResize: Boolean = false, notifyPtyNow: Boolean = true) {
         pendingResizeRunnable?.let { mainHandler.removeCallbacks(it) }
-        if (width <= 0 || height <= 0 || imeAnimating || gestureController.isScaling) return
-        val r = Runnable {
-            if (imeAnimating || gestureController.isScaling || width <= 0 || height <= 0) return@Runnable
-            val newCols = max(10, floor((width / cellWidth).toDouble()).toInt())
-            val newRows = max(4, floor((height / cellHeight).toDouble()).toInt())
-            if (newCols != cols || newRows != rows) {
-                cols = newCols; rows = newRows
-                val cw = cellWidth.roundToInt(); val ch = cellHeight.roundToInt()
+        pendingResizeRunnable = null
+        if (width <= 0 || height <= 0 || isImeAnimating || gestureController.isScaling) return
+        val newCols = max(10, floor((width / cellWidth).toDouble()).toInt())
+        val newRows = max(4, floor((height / cellHeight).toDouble()).toInt())
+        val changed = !hasMeasuredGrid || newCols != cols || newRows != rows
+        val ptyOutOfSync = isPtyOutOfSync(newCols, newRows)
+        hasMeasuredGrid = true
+        if (changed || forceSessionResize || ptyOutOfSync) {
+            val wasAtBottom = !lastScrolledOffBottom
+            cols = newCols; rows = newRows
+            val cw = cellWidth.roundToInt(); val ch = cellHeight.roundToInt()
+            if (changed || forceSessionResize) {
                 session?.resize(cols, rows, cw, ch)
-                onTerminalResize?.invoke(cols, rows, cw, ch)
-                refreshFrame(forceFull = true)
+                if (wasAtBottom) session?.scrollToBottom()
             }
+            if (notifyPtyNow) {
+                pendingPtyResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingPtyResizeRunnable = null
+                onTerminalResize?.invoke(cols, rows, cw, ch)
+            } else {
+                scheduleDebouncedPtyResize(90L)
+            }
+            refreshFrame(forceFull = true)
         }
+    }
+
+    private fun scheduleDebouncedResize(delayMs: Long = 96L) {
+        pendingResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (width <= 0 || height <= 0 || isImeAnimating || gestureController.isScaling) return
+        val r = Runnable { applyResizeNow(forceSessionResize = false, notifyPtyNow = true) }
         pendingResizeRunnable = r
-        mainHandler.postDelayed(r, 80L)
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    private fun scheduleDebouncedPtyResize(delayMs: Long = 90L) {
+        pendingPtyResizeRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (width <= 0 || height <= 0) return
+        val r = Runnable {
+            pendingPtyResizeRunnable = null
+            onTerminalResize?.invoke(cols, rows, cellWidth.roundToInt(), cellHeight.roundToInt())
+        }
+        pendingPtyResizeRunnable = r
+        mainHandler.postDelayed(r, delayMs)
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
@@ -288,16 +544,45 @@ class GhosttyTerminalView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val s = session
-        if (s != null && !s.isRenderHeld()) {
-            val updated = s.updateSnapshot(forceFull = false)
-            if (updated != null) snapshot = updated
+        if (!isImeAnimating && pendingResizeRunnable == null && imeSettleResizeRunnable == null && !gestureController.isScaling && width > 0 && height > 0) {
+            val wantCols = max(10, floor((width / cellWidth).toDouble()).toInt())
+            val wantRows = max(4, floor((height / cellHeight).toDouble()).toInt())
+            if (!hasMeasuredGrid) {
+                applyResizeNow(forceSessionResize = true, notifyPtyNow = true)
+            } else if (wantCols != cols || wantRows != rows) {
+                scheduleDebouncedResize(delayMs = 96L)
+            } else if (pendingPtyResizeRunnable == null && isPtyOutOfSync(wantCols, wantRows)) {
+                scheduleDebouncedPtyResize(90L)
+            }
         }
-        selection.refreshAnchor(snapshot, cellWidth, cellHeight)
+        var snapshotUpdated = false
+        val s = session
+        if (s != null) {
+            val held = s.isRenderHeld()
+            if (held) {
+                vtDirty = true
+            } else if (vtDirty || snapshot == null) {
+                vtDirty = false
+                val updated = s.updateSnapshot(forceFull = false)
+                if (updated != null) {
+                    snapshot = updated
+                    snapshotVersion++
+                    snapshotUpdated = true
+                }
+            }
+        }
+        val originY = currentGridOriginY()
+        if (snapshotUpdated || selection.isActive || selection.anchor.hasSelection) {
+            selection.refreshAnchor(snapshot, cellWidth, cellHeight, originY)
+        }
         notifyScrolledOffIfChanged(snapshot?.isScrolledOffBottom == true)
+        if (snapshotUpdated && shouldSyncImeSelection()) {
+            imeBridge.syncSelectionState(snapshot)
+        }
         renderer.draw(
             canvas = canvas,
             snap = snapshot,
+            snapshotVersion = snapshotVersion,
             viewWidth = width,
             viewHeight = height,
             cellW = cellWidth,
@@ -308,6 +593,7 @@ class GhosttyTerminalView @JvmOverloads constructor(
             searchHighlights = searchHighlights,
             selectionAnchor = selection.anchor,
             previewHighlightOnly = selection.debugPreviewAnchor != null,
+            gridOriginY = originY,
         )
     }
 
@@ -315,6 +601,29 @@ class GhosttyTerminalView @JvmOverloads constructor(
         if (off != lastScrolledOffBottom) {
             lastScrolledOffBottom = off
             onScrolledOffBottomChanged?.invoke(off)
+        }
+    }
+
+    companion object {
+        const val MIN_FONT_SIZE_SP = 6.0f
+        const val MAX_FONT_SIZE_SP = 20.0f
+        const val DEFAULT_FONT_SIZE_SP = 7.5f
+        const val TERMINAL_HORIZONTAL_PADDING_DP = 2f
+
+        fun computeAdaptiveDefaultFontSizeSp(
+            widthPx: Int,
+            density: Float,
+            scaledDensity: Float,
+            targetCols: Int = 80,
+            horizontalPaddingDp: Float = TERMINAL_HORIZONTAL_PADDING_DP,
+            charWidthRatio: Float = 0.625f,
+        ): Float {
+            if (widthPx <= 0) return DEFAULT_FONT_SIZE_SP
+            val usablePx = max(1f, widthPx - 2f * horizontalPaddingDp * density)
+            val safeCols = targetCols.coerceAtLeast(40)
+            val rawSp = (usablePx / safeCols / charWidthRatio) / max(0.5f, scaledDensity)
+            val flooredHalf = floor(rawSp * 2f) / 2f
+            return flooredHalf.coerceIn(7.0f, 11.5f)
         }
     }
 }

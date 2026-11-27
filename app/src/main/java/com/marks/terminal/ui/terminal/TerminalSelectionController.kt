@@ -20,6 +20,7 @@ data class SelectionAnchorRect(
     val endCol: Int = 0,
     val endRow: Int = 0,
     val activeHandle: SelectionHandleHit = SelectionHandleHit.NONE,
+    val canEditSelection: Boolean = false,
 )
 
 enum class SelectionHandleHit {
@@ -64,10 +65,11 @@ class TerminalSelectionController(
         cellW: Float,
         cellH: Float,
         enabled: Boolean,
+        gridOriginY: Float = 0f,
     ) {
         if (!enabled) {
             debugPreviewAnchor = null
-            refreshAnchor(snapshot, cellW, cellH)
+            refreshAnchor(snapshot, cellW, cellH, gridOriginY)
             return
         }
         val targetRow = findPreviewRow(snapshot, rows)
@@ -75,9 +77,9 @@ class TerminalSelectionController(
         val c1 = (c0 + 18).coerceAtMost(max(c0 + 1, cols - 1))
         val preview = SelectionAnchorRect(
             startX = c0 * cellW,
-            startY = targetRow * cellH,
+            startY = gridOriginY + targetRow * cellH,
             endX = c1 * cellW,
-            endY = targetRow * cellH,
+            endY = gridOriginY + targetRow * cellH,
             lineHeight = cellH,
             isDragging = false,
             hasSelection = true,
@@ -99,14 +101,27 @@ class TerminalSelectionController(
         xPx: Float,
         yPx: Float,
         viewH: Int,
+        snapshot: TerminalSnapshot? = null,
     ): Boolean {
         val s = session ?: return false
         debugPreviewAnchor = null
         activeHandle = SelectionHandleHit.NONE
-        if (s.selectWordAt(col, row)) return true
-        val ok = s.selectionGesture(GhosttyNative.SEL_PRESS, col, row, xPx, yPx, viewH) ||
-            s.selectionGesture(GhosttyNative.SEL_DEEP_PRESS, col, row, xPx, yPx, viewH)
-        s.selectionGesture(GhosttyNative.SEL_DEEP_PRESS, col, row, xPx, yPx, viewH)
+        var effCol = col
+        var effRow = row
+        if (snapshot != null && !snapshot.isAltScreen && !snapshot.isScrolledOffBottom) {
+            val maxRow = maxSelectableRow(snapshot, snapshot.rows)
+            val maxCol = max(0, snapshot.cols - 1)
+            val cy = snapshot.cursorY.coerceIn(0, max(0, snapshot.rows - 1))
+            val cx = snapshot.cursorX.coerceIn(0, maxCol)
+            if (effRow > maxRow || (effRow == cy && effCol > lastNonBlankColOnRow(snapshot, effRow) && effCol >= cx)) {
+                effCol = cx
+                effRow = cy
+            }
+        }
+        if (s.selectWordAt(effCol, effRow)) return true
+        val ok = s.selectionGesture(GhosttyNative.SEL_PRESS, effCol, effRow, xPx, yPx, viewH) ||
+            s.selectionGesture(GhosttyNative.SEL_DEEP_PRESS, effCol, effRow, xPx, yPx, viewH)
+        s.selectionGesture(GhosttyNative.SEL_DEEP_PRESS, effCol, effRow, xPx, yPx, viewH)
         return ok
     }
 
@@ -125,6 +140,7 @@ class TerminalSelectionController(
         xPx: Float,
         yPx: Float,
         viewH: Int,
+        snapshot: TerminalSnapshot? = null,
     ) {
         if (activeHandle == SelectionHandleHit.NONE) {
             activeHandle = SelectionHandleHit.END
@@ -134,11 +150,16 @@ class TerminalSelectionController(
             updateLocalPreviewDrag(col, row)
             return
         }
+        val effRow = if (snapshot != null && !snapshot.isAltScreen && !snapshot.isScrolledOffBottom) {
+            row.coerceIn(0, maxSelectableRow(snapshot, snapshot.rows))
+        } else {
+            row
+        }
         val moveStart = activeHandle == SelectionHandleHit.START
-        when (session.moveSelectionHandle(moveStart, col, row)) {
+        when (session.moveSelectionHandle(moveStart, col, effRow)) {
             1 -> activeHandle = SelectionHandleHit.START
             2 -> activeHandle = SelectionHandleHit.END
-            else -> session.selectionGesture(GhosttyNative.SEL_DRAG, col, row, xPx, yPx, viewH)
+            else -> session.selectionGesture(GhosttyNative.SEL_DRAG, col, effRow, xPx, yPx, viewH)
         }
         if (!anchor.isDragging || anchor.activeHandle != activeHandle) {
             anchor = anchor.copy(isDragging = true, activeHandle = activeHandle)
@@ -202,7 +223,7 @@ class TerminalSelectionController(
         }
     }
 
-    fun refreshAnchor(snapshot: TerminalSnapshot?, cellW: Float, cellH: Float) {
+    fun refreshAnchor(snapshot: TerminalSnapshot?, cellW: Float, cellH: Float, gridOriginY: Float = 0f) {
         val dragging = activeHandle != SelectionHandleHit.NONE
         val preview = debugPreviewAnchor
         if (preview != null) {
@@ -213,10 +234,22 @@ class TerminalSelectionController(
             }
             return
         }
-        val computed = computeSelectionBounds(snapshot, cellW, cellH)
-            .copy(isDragging = dragging, activeHandle = if (dragging) activeHandle else SelectionHandleHit.NONE)
-        if (computed != anchor) {
-            anchor = computed
+        if (snapshot == null || (!snapshot.hasSelection && !anchor.hasSelection)) {
+            if (anchor.hasSelection || anchor.isDragging) {
+                anchor = SelectionAnchorRect()
+                onAnchorChanged(anchor)
+            }
+            return
+        }
+        val computed = computeSelectionBounds(snapshot, cellW, cellH, gridOriginY)
+        val editable = TerminalPromptInputEditor.editableSelection(snapshot, computed) != null
+        val finalAnchor = computed.copy(
+            isDragging = dragging,
+            activeHandle = if (dragging) activeHandle else SelectionHandleHit.NONE,
+            canEditSelection = editable,
+        )
+        if (finalAnchor != anchor) {
+            anchor = finalAnchor
             onAnchorChanged(anchor)
         }
     }
@@ -228,10 +261,30 @@ class TerminalSelectionController(
         cellW: Float,
         cellH: Float,
         viewH: Int,
+        snapshot: TerminalSnapshot? = null,
     ) {
         val s = session ?: return
         debugPreviewAnchor = null
         activeHandle = SelectionHandleHit.NONE
+        val line = TerminalPromptInputEditor.extract(snapshot)
+        if (line != null && line.text.isNotEmpty()) {
+            val promptFullCoords = line.charRangeToViewportCoords(0, line.text.length)
+            val inPromptInput = !anchor.hasSelection ||
+                ((anchor.startRow > line.startRow || (anchor.startRow == line.startRow && anchor.startCol >= line.promptEndCol)) &&
+                    (anchor.endRow < line.endRow || (anchor.endRow == line.endRow && anchor.endCol <= max(line.endCol, cols - 1))))
+            val alreadyPromptAll = promptFullCoords != null && anchor.hasSelection &&
+                anchor.startRow == promptFullCoords[1] && anchor.startCol == promptFullCoords[0] &&
+                anchor.endRow == promptFullCoords[3] && anchor.endCol == promptFullCoords[2]
+            if (promptFullCoords != null && inPromptInput && !alreadyPromptAll) {
+                if (s.selectRange(promptFullCoords[0], promptFullCoords[1], promptFullCoords[2], promptFullCoords[3])) return
+            }
+        }
+        val visibleBounds = TerminalPromptInputEditor.findVisibleNonBlankBounds(snapshot)
+        if (visibleBounds != null &&
+            s.selectRange(visibleBounds[0], visibleBounds[1], visibleBounds[2], visibleBounds[3])
+        ) {
+            return
+        }
         if (s.selectAll()) return
         val maxCol = max(0, cols - 1)
         val maxRow = max(0, rows - 1)
@@ -266,10 +319,39 @@ class TerminalSelectionController(
     companion object {
         private const val TEARDROP_RADIUS_DP = 6.5f
 
+        fun maxSelectableRow(snapshot: TerminalSnapshot?, defaultRows: Int): Int {
+            if (snapshot == null) return max(0, defaultRows - 1)
+            val lastRow = max(0, snapshot.rows - 1)
+            if (snapshot.isAltScreen || snapshot.isScrolledOffBottom) return lastRow
+            var lastNonBlankRow = 0
+            for (r in snapshot.rows - 1 downTo 0) {
+                if (lastNonBlankColOnRow(snapshot, r) >= 0) {
+                    lastNonBlankRow = r
+                    break
+                }
+            }
+            return max(snapshot.cursorY.coerceAtLeast(0), lastNonBlankRow).coerceIn(0, lastRow)
+        }
+
+        private fun lastNonBlankColOnRow(snapshot: TerminalSnapshot, row: Int): Int {
+            if (row !in 0 until snapshot.rows) return -1
+            for (c in snapshot.cols - 1 downTo 0) {
+                val flags = snapshot.cellFlags(row, c)
+                val wide = (flags ushr GhosttyNative.SNAP_FLAG_WIDE_SHIFT) and 0x3
+                if (wide == GhosttyNative.CELL_WIDE_SPACER_TAIL || wide == GhosttyNative.CELL_WIDE_SPACER_HEAD) continue
+                val cp = snapshot.cellCodepointOrPool(row, c)
+                if (cp != 0 && cp != 0x20) {
+                    return if (wide == GhosttyNative.CELL_WIDE_WIDE) min(snapshot.cols - 1, c + 1) else c
+                }
+            }
+            return -1
+        }
+
         fun computeSelectionBounds(
             snapshot: TerminalSnapshot?,
             cellW: Float,
             cellH: Float,
+            gridOriginY: Float = 0f,
         ): SelectionAnchorRect {
             if (snapshot == null || cellW <= 0f || cellH <= 0f) return SelectionAnchorRect()
             var found = false
@@ -300,9 +382,9 @@ class TerminalSelectionController(
             if (!found) return SelectionAnchorRect()
             return SelectionAnchorRect(
                 startX = firstCol * cellW,
-                startY = firstRow * cellH,
+                startY = gridOriginY + firstRow * cellH,
                 endX = lastEndX,
-                endY = lastRow * cellH,
+                endY = gridOriginY + lastRow * cellH,
                 lineHeight = cellH,
                 isDragging = false,
                 hasSelection = true,
@@ -320,13 +402,27 @@ class TerminalSelectionController(
             anchor: SelectionAnchorRect,
             hitRadiusPx: Float,
             dpScale: Float = hitRadiusPx / 36f,
+            viewW: Int = Int.MAX_VALUE,
+            viewH: Int = Int.MAX_VALUE,
         ): SelectionHandleHit {
             if (!anchor.hasSelection) return SelectionHandleHit.NONE
             val r = TEARDROP_RADIUS_DP * dpScale
-            val startCenterX = anchor.startX - r
-            val startCenterY = anchor.startY + anchor.lineHeight + r
-            val endCenterX = anchor.endX + r
-            val endCenterY = anchor.endY + anchor.lineHeight + r
+            val halfStem = 0.9f * dpScale
+            val maxW = if (viewW == Int.MAX_VALUE) Float.MAX_VALUE else max(halfStem, viewW.toFloat() - halfStem)
+            val vWf = if (viewW == Int.MAX_VALUE) Float.MAX_VALUE else viewW.toFloat()
+            val vHf = if (viewH == Int.MAX_VALUE) Float.MAX_VALUE else viewH.toFloat()
+
+            fun handleCenter(x: Float, rowTop: Float, isStart: Boolean): Pair<Float, Float> {
+                val stemX = x.coerceIn(halfStem, maxW)
+                val flipUp = rowTop + anchor.lineHeight + 2f * r > vHf && rowTop >= 2f * r
+                val drawLeft = if (isStart) stemX >= 2f * r else stemX + 2f * r > vWf
+                val cx = if (drawLeft) stemX - r else stemX + r
+                val cy = if (flipUp) rowTop - r else rowTop + anchor.lineHeight + r
+                return cx to cy
+            }
+
+            val (startCenterX, startCenterY) = handleCenter(anchor.startX, anchor.startY, isStart = true)
+            val (endCenterX, endCenterY) = handleCenter(anchor.endX, anchor.endY, isStart = false)
             val distStart = hypot(touchX - startCenterX, touchY - startCenterY)
             val distEnd = hypot(touchX - endCenterX, touchY - endCenterY)
             return when {

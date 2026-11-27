@@ -1,5 +1,5 @@
 #!/bin/sh
-# Idempotent provisioning script for MarkS Ubuntu 26.04.1 LTS rootfs.
+# Idempotent provisioning script for MarkS Ubuntu 26.04 LTS rootfs.
 # Args: [ROOTFS] [NATIVE_LIB_DIR] [PERSIST_DIR]
 set -eu
 
@@ -63,6 +63,9 @@ add_group aid_everybody 9997
 cat > "$R/etc/apt/apt.conf.d/99marks-android" <<'EOF'
 APT::Sandbox::User "root";
 Acquire::Retries "3";
+Acquire::http::Timeout "10";
+Acquire::https::Timeout "10";
+Acquire::ForceIPv4 "true";
 EOF
 
 cat > "$R/etc/gitconfig" <<'EOF'
@@ -92,6 +95,7 @@ export LANG=C.UTF-8
 export LC_ALL=C.UTF-8
 export TERM="${TERM:-xterm-256color}"
 export COLORTERM=truecolor
+export COLORFGBG="${COLORFGBG:-15;0}"
 if [ -f /usr/share/zoneinfo/Asia/Taipei ]; then
     export TZ=Asia/Taipei
 else

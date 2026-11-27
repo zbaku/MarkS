@@ -255,6 +255,7 @@ int main(int argc, char **argv) {
             while ((p = waitpid(-1, NULL, WNOHANG)) > 0) {
                 if (p == g_holder_pid) g_terminate = 1;
             }
+            if (g_terminate) break;
         }
         struct pollfd pfds[2] = {
             { .fd = rootd_fd, .events = POLLIN, .revents = 0 },

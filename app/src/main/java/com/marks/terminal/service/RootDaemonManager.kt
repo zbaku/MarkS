@@ -207,7 +207,8 @@ object RootDaemonManager {
         runCatching {
             execCommand(
                 sockPath,
-                "if [ -f /usr/share/terminfo/xterm-ghostty.terminfo ] && [ ! -f /usr/share/terminfo/x/xterm-ghostty ] && [ -x /usr/bin/tic ]; then /usr/bin/tic -x -o /usr/share/terminfo /usr/share/terminfo/xterm-ghostty.terminfo; fi",
+                "if [ -f /usr/share/terminfo/xterm-ghostty.terminfo ] && [ ! -f /usr/share/terminfo/x/xterm-ghostty ] && [ -x /usr/bin/tic ]; then /usr/bin/tic -x -o /usr/share/terminfo /usr/share/terminfo/xterm-ghostty.terminfo; fi; " +
+                    "if [ -f /etc/profile.d/marks-compat.sh ] && ! grep -q 'COLORFGBG' /etc/profile.d/marks-compat.sh; then printf 'export COLORFGBG=\"\${COLORFGBG:-15;0}\"\\n' >> /etc/profile.d/marks-compat.sh; fi",
             )
         }
     }
@@ -247,18 +248,18 @@ object RootDaemonManager {
     fun createSession(sockPath: String, cols: Int, rows: Int, title: String = "bash"): Int =
         createSessionV2(sockPath, cols, rows, title).id
 
-    fun resizeSession(sockPath: String, id: Int, cols: Int, rows: Int, wPx: Int, hPx: Int) {
-        sendSingleLineRpc(sockPath, "RESIZE $id $cols $rows $wPx $hPx", 1000)
+    fun resizeSession(sockPath: String, id: Int, cols: Int, rows: Int, wPx: Int, hPx: Int): Boolean {
+        return sendSingleLineRpc(sockPath, "RESIZE $id $cols $rows $wPx $hPx", 1000)?.startsWith("OK") == true
     }
 
     fun killSession(sockPath: String, id: Int) {
         sendSingleLineRpc(sockPath, "KILL $id", 2000)
     }
 
-    fun execCommand(sockPath: String, cmd: String): String {
+    fun execCommand(sockPath: String, cmd: String, timeoutMs: Int = 15000): String {
         LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
             sock.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
-            sock.soTimeout = 15000
+            sock.soTimeout = timeoutMs
             val clean = cmd.replace('\n', ';')
             sock.outputStream.write("EXEC $clean\n".toByteArray(StandardCharsets.UTF_8))
             sock.outputStream.flush()

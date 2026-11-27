@@ -11,6 +11,8 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 enum class BackupScope { FULL_PERSIST, CONFIG_ONLY }
 
@@ -36,6 +38,7 @@ interface BackupArchiveEngine {
     fun moveDir(srcDir: File, dstDir: File): Boolean
     fun deleteDir(dir: File): Boolean
     fun beforeLiveSwap() {}
+    fun afterLiveSwap(restoredOk: Boolean): String? = null
 }
 
 /**
@@ -43,6 +46,11 @@ interface BackupArchiveEngine {
  */
 class AndroidRootBackupEngine(private val context: Context) : BackupArchiveEngine {
     private fun su(cmd: String): Pair<Int, String> {
+        val ownRoots = listOf(
+            context.filesDir.absolutePath,
+            runCatching { context.filesDir.canonicalPath }.getOrDefault(context.filesDir.absolutePath),
+        ).distinct()
+        RootSecurityManager.guardHostSuCommand(cmd, ownRoots, File(context.filesDir, "logs/security-audit.log"))
         val proc = ProcessBuilder(RootfsInstaller.findSuBinary(), "-c", cmd).redirectErrorStream(true).start()
         val out = proc.inputStream.bufferedReader().readText()
         return proc.waitFor() to out.trim()
@@ -88,6 +96,21 @@ class AndroidRootBackupEngine(private val context: Context) : BackupArchiveEngin
 
     override fun beforeLiveSwap() = RootfsInstaller.gracefulStopDaemon(context, killSessions = true)
 
+    override fun afterLiveSwap(restoredOk: Boolean): String? {
+        val errors = mutableListOf<String>()
+        val daemonRes = runCatching { RootDaemonManager.ensureDaemonRunning(context) }
+        if (daemonRes.isFailure) {
+            errors += "守护进程重启失败: ${daemonRes.exceptionOrNull()?.message ?: "unknown"}"
+        } else if (daemonRes.getOrNull() != true) {
+            errors += "守护进程重启失败: 启动后未响应"
+        }
+        val bridgeRes = runCatching { TerminalForegroundService.rebindBridgeAndDns(context) }
+        if (bridgeRes.isFailure) {
+            errors += "桥接重绑失败: ${bridgeRes.exceptionOrNull()?.message ?: "unknown"}"
+        }
+        return errors.takeIf { it.isNotEmpty() }?.joinToString("；")
+    }
+
     private fun existingArgs(persistDir: File, subPaths: List<String>): String {
         val (rc, out) = su("cd '${persistDir.absolutePath}' && for p in ${subPaths.joinToString(" ") { "'$it'" }}; do [ -e \"\$p\" ] && printf '%s ' \"\$p\"; done")
         return if (rc == 0) out.trim() else ""
@@ -110,7 +133,7 @@ class ContainerBackupManager(
     private val backupsRoot = File(filesDir, "backups")
     private val persistDir = File(filesDir, "persist")
 
-    fun createBackup(scope: BackupScope, exportDir: File? = null): BackupManifest {
+    fun createBackup(scope: BackupScope, exportDir: File? = null): BackupManifest = backupLock.withLock {
         val subPaths = scopeSubPaths(scope)
         val estimated = engine.estimateBytes(persistDir, subPaths).coerceAtLeast(1024L)
         val required = estimated * 2 + minFreeMarginBytes
@@ -141,7 +164,7 @@ class ContainerBackupManager(
             File(bundleDir, "$archiveName.sha256").copyTo(File(outDir, "$archiveName.sha256"), overwrite = true)
             File(bundleDir, "manifest.json").copyTo(File(outDir, "manifest.json"), overwrite = true)
         }
-        return manifest
+        manifest
     }
 
     fun listBackups(): List<BackupManifest> {
@@ -169,14 +192,14 @@ class ContainerBackupManager(
         return VerifyResult(true, "SHA-256 校验通过 (${manifest.fileCount} 项)", manifest)
     }
 
-    fun restoreBackup(id: String, failHookForTest: (() -> Unit)? = null): RestoreResult {
+    fun restoreBackup(id: String, failHookForTest: (() -> Unit)? = null): RestoreResult = backupLock.withLock {
         val v = verifyBackup(id)
         val manifest = v.manifest
-        if (!v.ok || manifest == null) return RestoreResult(ok = false, rolledBack = false, message = v.reason)
+        if (!v.ok || manifest == null) return@withLock RestoreResult(ok = false, rolledBack = false, message = v.reason)
 
         val required = manifest.archiveBytes * 2 + minFreeMarginBytes
         val avail = freeSpaceProvider(filesDir)
-        if (avail < required) return RestoreResult(ok = false, rolledBack = false, message = "磁盘空间不足以安全恢复：需要 ${formatMb(required)}")
+        if (avail < required) return@withLock RestoreResult(ok = false, rolledBack = false, message = "磁盘空间不足以安全恢复：需要 ${formatMb(required)}")
 
         val bundleDir = File(backupsRoot, sanitizeId(id))
         val archiveFile = File(bundleDir, manifest.archiveName)
@@ -186,39 +209,99 @@ class ContainerBackupManager(
 
         val extracted = runCatching { engine.unpackTarGz(archiveFile, stagingDir) }.getOrElse { t ->
             engine.deleteDir(stagingDir)
-            return RestoreResult(ok = false, rolledBack = false, message = "解包暂存区失败: ${t.message}")
+            return@withLock RestoreResult(ok = false, rolledBack = false, message = "解包暂存区失败: ${t.message}")
         }
         if (extracted <= 0) {
             engine.deleteDir(stagingDir)
-            return RestoreResult(ok = false, rolledBack = false, message = "备份解包内容为空")
+            return@withLock RestoreResult(ok = false, rolledBack = false, message = "备份解包内容为空")
         }
 
         engine.beforeLiveSwap()
-        engine.deleteDir(prevDir)
-        val hadPersist = persistDir.exists()
-        return try {
-            if (hadPersist) check(engine.moveDir(persistDir, prevDir)) { "备份旧 persist 到 persist.prev 失败" }
-            failHookForTest?.invoke()
-            if (manifest.scope == BackupScope.CONFIG_ONLY && prevDir.exists()) {
-                check(engine.copyOverlay(prevDir, persistDir)) { "还原基础 persist 失败" }
-                check(engine.copyOverlay(stagingDir, persistDir)) { "覆盖配置备份失败" }
-                engine.deleteDir(stagingDir)
-            } else {
-                check(engine.moveDir(stagingDir, persistDir)) { "切换 staging 为 persist 失败" }
-            }
+        var restoredOk = false
+        var postErr: String? = null
+        val journalFile = File(filesDir, RESTORE_JOURNAL_NAME)
+        val swapResult = try {
+            recoverInterruptedRestoreLocked()
             engine.deleteDir(prevDir)
-            RestoreResult(ok = true, rolledBack = false, message = "恢复成功 (${manifest.id})")
-        } catch (t: Throwable) {
-            if (hadPersist && prevDir.exists()) {
-                engine.deleteDir(persistDir)
-                engine.moveDir(prevDir, persistDir)
+            val hadPersist = persistDir.exists()
+            var rollbackOk = true
+            try {
+                journalFile.writeText(manifest.id)
+                if (hadPersist) check(engine.moveDir(persistDir, prevDir)) { "备份旧 persist 到 persist.prev 失败" }
+                failHookForTest?.invoke()
+                if (manifest.scope == BackupScope.CONFIG_ONLY && prevDir.exists()) {
+                    check(engine.copyOverlay(prevDir, persistDir)) { "还原基础 persist 失败" }
+                    check(engine.copyOverlay(stagingDir, persistDir)) { "覆盖配置备份失败" }
+                    engine.deleteDir(stagingDir)
+                } else {
+                    check(engine.moveDir(stagingDir, persistDir)) { "切换 staging 为 persist 失败" }
+                }
+                journalFile.delete()
+                engine.deleteDir(prevDir)
+                restoredOk = true
+                RestoreResult(ok = true, rolledBack = false, message = "恢复成功 (${manifest.id})")
+            } catch (t: Throwable) {
+                if (hadPersist && prevDir.exists()) {
+                    engine.deleteDir(persistDir)
+                    rollbackOk = engine.moveDir(prevDir, persistDir)
+                }
+                if (rollbackOk || !prevDir.exists()) {
+                    journalFile.delete()
+                }
+                engine.deleteDir(stagingDir)
+                RestoreResult(
+                    ok = false,
+                    rolledBack = rollbackOk,
+                    message = if (rollbackOk) "恢复失败并已完整回滚: ${t.message}" else "恢复失败且回滚未完成: ${t.message}",
+                )
             }
+        } finally {
             engine.deleteDir(stagingDir)
-            RestoreResult(ok = false, rolledBack = true, message = "恢复失败并已完整回滚: ${t.message}")
+            postErr = runCatching { engine.afterLiveSwap(restoredOk) }
+                .getOrElse { it.message ?: it.javaClass.simpleName }
+                ?.takeIf { it.isNotBlank() }
+        }
+        return when {
+            postErr == null -> swapResult
+            swapResult.ok -> RestoreResult(
+                ok = false,
+                rolledBack = false,
+                message = "数据已恢复 (${manifest.id})，但守护重启异常：$postErr",
+            )
+            else -> swapResult.copy(message = "${swapResult.message}；且$postErr")
         }
     }
 
-    fun deleteBackup(id: String): Boolean = engine.deleteDir(File(backupsRoot, sanitizeId(id)))
+    fun recoverInterruptedRestore(): Boolean = backupLock.withLock {
+        recoverInterruptedRestoreLocked()
+    }
+
+    private fun recoverInterruptedRestoreLocked(): Boolean {
+        val prevDir = File(filesDir, "persist.prev")
+        val stagingDir = File(filesDir, "persist.staging")
+        val journalFile = File(filesDir, RESTORE_JOURNAL_NAME)
+        if (prevDir.exists() && (!persistDir.exists() || journalFile.exists())) {
+            if (persistDir.exists()) {
+                engine.deleteDir(persistDir)
+            }
+            val restored = engine.moveDir(prevDir, persistDir)
+            if (restored) {
+                journalFile.delete()
+                engine.deleteDir(stagingDir)
+                return true
+            }
+            return false
+        }
+        if (journalFile.exists()) {
+            journalFile.delete()
+            engine.deleteDir(stagingDir)
+        }
+        return false
+    }
+
+    fun deleteBackup(id: String): Boolean = backupLock.withLock {
+        engine.deleteDir(File(backupsRoot, sanitizeId(id)))
+    }
 
     fun handleCli(args: List<String>): String {
         return when (val cmd = args.firstOrNull() ?: "list") {
@@ -279,6 +362,8 @@ class ContainerBackupManager(
 
     companion object {
         const val DEFAULT_FREE_MARGIN_BYTES = 128L * 1024L * 1024L
+        const val RESTORE_JOURNAL_NAME = "persist.restore-in-progress"
+        private val backupLock = ReentrantLock()
 
         fun toUiItems(manifests: List<BackupManifest>): List<ContainerBackupItemUi> = manifests.map { m ->
             ContainerBackupItemUi(

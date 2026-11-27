@@ -96,21 +96,53 @@ class ProxyEnvironmentManager(
 
     fun handleCli(args: List<String>, sessionId: String? = null): String {
         val first = args.firstOrNull() ?: "status"
-        if (first == "status" || first == "--status") return formatRedactedStatus(sessionId)
-        if (first == "--export") return formatShellExports(effectiveConfig(sessionId).second)
-        if (first == "--unset" || first == "unset") {
-            val sc = parseScope(args)
-            clearScope(if (args.contains("all") || args.contains("--all")) null else sc, sessionId)
+        if (first == "status" || first == "--status") {
+            require(args.size <= 1) { "unexpected argument: ${args[1]}" }
             return formatRedactedStatus(sessionId)
         }
-        val scope = parseScope(args) ?: ProxyScope.PERSISTENT
+        if (first == "--export") {
+            require(args.size <= 1) { "unexpected argument: ${args[1]}" }
+            return formatShellExports(effectiveConfig(sessionId).second)
+        }
+        if (first == "--unset" || first == "unset") {
+            return handleUnsetCli(args.drop(1), sessionId)
+        }
+        val setArgs = when {
+            first == "set" -> args.drop(1)
+            first.startsWith("-") -> args
+            else -> throw IllegalArgumentException("unknown argument: $first")
+        }
+        val parsedScope = extractScopeArg(setArgs, allowAll = false)
+        val scope = parsedScope ?: ProxyScope.PERSISTENT
         val current = when (scope) {
             ProxyScope.TEMPORARY -> temporaryConfig ?: ProxyConfig()
             ProxyScope.SESSION -> sessionConfigs[sessionId?.ifBlank { "default" } ?: "default"] ?: ProxyConfig()
             ProxyScope.PERSISTENT -> store.loadPersistent()
         }
-        val updated = parseSetArgs(args, current)
+        val updated = parseSetArgs(setArgs, current)
         setProxy(scope, updated, sessionId)
+        return formatRedactedStatus(sessionId)
+    }
+
+    private fun handleUnsetCli(rest: List<String>, sessionId: String?): String {
+        var sawAll = false
+        var explicitScope: ProxyScope? = null
+        var i = 0
+        while (i < rest.size) {
+            when (val tok = rest[i]) {
+                "all", "--all" -> sawAll = true
+                "--scope", "-s" -> {
+                    val raw = rest.getOrNull(i + 1)
+                        ?: throw IllegalArgumentException("missing value for $tok")
+                    val sc = parseScopeValue(raw, allowAll = true)
+                    if (sc == null) sawAll = true else explicitScope = sc
+                    i++
+                }
+                else -> throw IllegalArgumentException("unknown argument for unset: $tok")
+            }
+            i++
+        }
+        clearScope(if (sawAll) null else explicitScope, sessionId)
         return formatRedactedStatus(sessionId)
     }
 
@@ -126,31 +158,93 @@ class ProxyEnvironmentManager(
         }.trimEnd()
     }
 
-    private fun parseScope(args: List<String>): ProxyScope? {
-        val idx = args.indexOfFirst { it == "--scope" || it == "-s" }
-        val raw = if (idx >= 0 && idx + 1 < args.size) args[idx + 1].lowercase() else return null
-        return when (raw) {
-            "temp", "temporary" -> ProxyScope.TEMPORARY
-            "session" -> ProxyScope.SESSION
-            "persist", "persistent" -> ProxyScope.PERSISTENT
-            else -> null
+    private fun extractScopeArg(args: List<String>, allowAll: Boolean): ProxyScope? {
+        var resolved: ProxyScope? = null
+        var i = 0
+        while (i < args.size) {
+            val tok = args[i]
+            if (tok == "--scope" || tok == "-s") {
+                val raw = args.getOrNull(i + 1) ?: throw IllegalArgumentException("missing value for $tok")
+                resolved = parseScopeValue(raw, allowAll)
+                i += 2
+                continue
+            }
+            i++
         }
+        return resolved
+    }
+
+    private fun parseScopeValue(raw: String, allowAll: Boolean): ProxyScope? = when (raw.lowercase()) {
+        "temp", "temporary" -> ProxyScope.TEMPORARY
+        "session" -> ProxyScope.SESSION
+        "persist", "persistent" -> ProxyScope.PERSISTENT
+        "all" -> if (allowAll) null else throw IllegalArgumentException("scope 'all' is only valid for unset")
+        else -> throw IllegalArgumentException("unknown scope: $raw")
     }
 
     private fun parseSetArgs(args: List<String>, base: ProxyConfig): ProxyConfig {
         var http = base.httpProxy; var https = base.httpsProxy; var all = base.allProxy; var noP = base.noProxy
+        var hasMutation = false
         var i = 0
         while (i < args.size) {
-            when (args[i]) {
-                "--set" -> if (i + 1 < args.size) { val u = args[++i]; http = u; https = u; all = u }
-                "--http" -> if (i + 1 < args.size) http = args[++i]
-                "--https" -> if (i + 1 < args.size) https = args[++i]
-                "--all" -> if (i + 1 < args.size) all = args[++i]
-                "--no-proxy" -> if (i + 1 < args.size) noP = args[++i]
+            when (val tok = args[i]) {
+                "--scope", "-s" -> {
+                    val raw = args.getOrNull(i + 1) ?: throw IllegalArgumentException("missing value for $tok")
+                    parseScopeValue(raw, allowAll = false)
+                    i++
+                }
+                "--set" -> {
+                    val raw = args.getOrNull(i + 1) ?: throw IllegalArgumentException("missing URL for --set")
+                    val u = validateProxyUrl(raw, tok)
+                    http = u; https = u; all = u
+                    hasMutation = true
+                    i++
+                }
+                "--http" -> {
+                    val raw = args.getOrNull(i + 1) ?: throw IllegalArgumentException("missing URL for --http")
+                    http = validateProxyUrl(raw, tok)
+                    hasMutation = true
+                    i++
+                }
+                "--https" -> {
+                    val raw = args.getOrNull(i + 1) ?: throw IllegalArgumentException("missing URL for --https")
+                    https = validateProxyUrl(raw, tok)
+                    hasMutation = true
+                    i++
+                }
+                "--all" -> {
+                    val raw = args.getOrNull(i + 1) ?: throw IllegalArgumentException("missing URL for --all")
+                    all = validateProxyUrl(raw, tok)
+                    hasMutation = true
+                    i++
+                }
+                "--no-proxy" -> {
+                    val raw = args.getOrNull(i + 1) ?: throw IllegalArgumentException("missing value for --no-proxy")
+                    require(!raw.contains('\n') && !raw.contains('\r')) { "invalid --no-proxy value" }
+                    noP = raw.trim()
+                    hasMutation = true
+                    i++
+                }
+                else -> throw IllegalArgumentException("unknown argument: $tok")
             }
             i++
         }
+        require(hasMutation) { "no proxy setting specified (use --set, --http, --https, --all, or --no-proxy)" }
         return ProxyConfig(http, https, all, noP)
+    }
+
+    private fun validateProxyUrl(raw: String, flag: String): String {
+        val trimmed = raw.trim()
+        require(trimmed.isNotEmpty() && !trimmed.contains('\n') && !trimmed.contains('\r')) {
+            "invalid proxy URL for $flag"
+        }
+        val m = PROXY_URL_REGEX.matchEntire(trimmed)
+            ?: throw IllegalArgumentException("invalid proxy URL for $flag: $raw (expected scheme://host:port)")
+        val hostPart = m.groupValues[2].substringAfterLast('@')
+        require(hostPart.isNotEmpty() && !hostPart.startsWith(":")) {
+            "invalid proxy host for $flag: $raw"
+        }
+        return trimmed
     }
 
     private fun syncEnvFile(config: ProxyConfig) {
@@ -167,6 +261,7 @@ class ProxyEnvironmentManager(
 
     companion object {
         private val CRED_REGEX = Regex("([a-zA-Z0-9+.-]+://)([^/@\\s]+)@")
+        private val PROXY_URL_REGEX = Regex("^(?i)(https?|socks4a?|socks5h?)://([^/\\s]+)(?:/.*)?$")
 
         fun redactUrl(url: String): String = RootSecurityManager.redactSensitive(CRED_REGEX.replace(url) { mr -> "${mr.groupValues[1]}***@" })
 

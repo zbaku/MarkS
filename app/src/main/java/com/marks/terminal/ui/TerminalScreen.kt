@@ -13,21 +13,23 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DrawerState
-import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,23 +62,29 @@ import kotlin.math.roundToInt
 @Composable
 fun TerminalScreen(
     state: TerminalAppState,
-    drawerState: DrawerState,
+    drawerOpen: Boolean,
+    onDrawerOpenChange: (Boolean) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val drawerAnim = remember { Animatable(if (drawerState.isOpen) 1f else 0f) }
+    val drawerAnim = remember { Animatable(if (drawerOpen) 1f else 0f) }
 
-    LaunchedEffect(drawerState.currentValue) {
-        val target = if (drawerState.isOpen) 1f else 0f
-        if (target == 1f) state.refreshDrawerForegroundInfo()
-        drawerAnim.animateTo(target, spring(dampingRatio = 0.86f, stiffness = 480f))
+    LaunchedEffect(drawerOpen) {
+        val target = if (drawerOpen) 1f else 0f
+        if (drawerOpen) state.refreshDrawerForegroundInfo()
+        if (drawerAnim.targetValue != target || (!drawerAnim.isRunning && drawerAnim.value != target)) {
+            drawerAnim.animateTo(target, spring(dampingRatio = 0.86f, stiffness = 480f))
+        }
     }
 
     fun setDrawerOpen(open: Boolean) {
         if (open) state.refreshDrawerForegroundInfo()
+        onDrawerOpenChange(open)
+        val target = if (open) 1f else 0f
         scope.launch {
-            launch { drawerAnim.animateTo(if (open) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 480f)) }
-            runCatching { drawerState.snapTo(if (open) DrawerValue.Open else DrawerValue.Closed) }
+            if (drawerAnim.targetValue != target || (!drawerAnim.isRunning && drawerAnim.value != target)) {
+                drawerAnim.animateTo(target, spring(dampingRatio = 0.86f, stiffness = 480f))
+            }
         }
     }
 
@@ -114,9 +122,7 @@ fun TerminalScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding(),
+                .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.ime)),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 var termW by remember { mutableIntStateOf(0) }
@@ -126,14 +132,13 @@ fun TerminalScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .padding(horizontal = 2.dp, vertical = 2.dp)
                             .onSizeChanged { termW = it.width; termH = it.height },
                     ) {
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
                                 GhosttyTerminalView(ctx).apply {
-                                    state.bindTerminalView(this)
                                     setFontSizeSp(state.fontSizeSp)
                                     onRequestOpenDrawer = { setDrawerOpen(true) }
                                     onDrawerDragDelta = { dx ->
@@ -149,21 +154,29 @@ fun TerminalScreen(
                                     onSearchShortcut = { state.openSearch() }
                                     onJumpToBottomShortcut = { state.isScrolledOffBottom = false }
                                     onTerminalResize = { c, r, wPx, hPx -> state.onTerminalResized(c, r, wPx, hPx) }
+                                    onCopyText = { state.copyTextDirect(it) }
+                                    onPasteClipboard = { state.pasteClipboard() }
+                                    onWriteError = { state.showToast(it) }
+                                    state.bindTerminalView(this)
                                 }
                             },
                         )
 
-                        SelectionPopup(
-                            anchor = state.selectionAnchor,
-                            containerW = termW,
-                            containerH = termH,
-                            onCopy = { state.copySelection() },
-                            onPaste = { state.pasteClipboard() },
-                            onSelectAll = { state.selectAllVisible() },
-                            onClear = { state.clearTerminal() },
-                            onResetTerminal = { state.resetTerminal() },
-                            onSearch = { state.openSearch() },
-                        )
+                        if (state.selectionAnchor.hasSelection && !state.selectionAnchor.isDragging) {
+                            SelectionPopup(
+                                anchor = state.selectionAnchor,
+                                containerW = termW,
+                                containerH = termH,
+                                onCopy = { state.copySelection() },
+                                onPaste = { state.pasteClipboard() },
+                                onSelectAll = { state.selectAllVisible() },
+                                onClear = { state.clearTerminal() },
+                                onResetTerminal = { state.resetTerminal() },
+                                onSearch = { state.openSearch() },
+                                onCut = { state.cutSelection() },
+                                onDelete = { state.deleteSelection() },
+                            )
+                        }
                     }
 
                     SearchOverlayBar(
@@ -238,6 +251,7 @@ fun TerminalScreen(
                     onRestoreBackup = { id -> state.restoreBackup(id) },
                     onDismiss = { state.closeOverlays() },
                     modifier = Modifier.align(Alignment.BottomCenter),
+                    isBusy = state.isContainerBusy,
                 )
             }
 

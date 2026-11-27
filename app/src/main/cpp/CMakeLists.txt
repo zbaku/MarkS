@@ -62,6 +62,7 @@ add_library(marks_vt SHARED
     vt/marks_vt_snapshot.c
     vt/marks_vt_input.c
     vt/marks_vt_search.c
+    vt/marks_vt_utf8.c
 )
 target_compile_options(marks_vt PRIVATE -D_GNU_SOURCE -Wall -Wextra)
 target_link_libraries(marks_vt PRIVATE ghostty_vt log)

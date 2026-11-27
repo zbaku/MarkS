@@ -1,6 +1,7 @@
 package com.marks.terminal.state
 
 import android.content.SharedPreferences
+import android.util.Log
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -52,8 +53,10 @@ class InMemorySessionMetaStore : SessionMetaStore {
 
 class SharedPreferencesSessionMetaStore(
     private val prefs: SharedPreferences,
+    private val onCorruptionDetected: (raw: String, recoveredFromBackup: Boolean) -> Unit = { _, _ -> },
 ) : SessionMetaStore {
     private val json = Json { ignoreUnknownKeys = true }
+    private var corruptionNotified = false
 
     @Synchronized
     override fun get(uuid: String): SessionMeta? {
@@ -75,8 +78,10 @@ class SharedPreferencesSessionMetaStore(
         val snapshot = readSnapshot()
         val updated = snapshot.entries.toMutableMap().apply { remove(uuid) }
         val nextLast = if (snapshot.lastActiveUuid == uuid) null else snapshot.lastActiveUuid
-        writeSnapshot(SessionMetaSnapshot(lastActiveUuid = nextLast, entries = updated))
-        prefs.edit().remove("rename_$uuid").apply()
+        writeSnapshot(
+            SessionMetaSnapshot(lastActiveUuid = nextLast, entries = updated),
+            extraRemovals = listOf("rename_$uuid"),
+        )
     }
 
     @Synchronized
@@ -95,19 +100,64 @@ class SharedPreferencesSessionMetaStore(
         val snapshot = readSnapshot()
         val updated = snapshot.entries.filterKeys { it in activeUuids }
         val nextLast = snapshot.lastActiveUuid?.takeIf { it in activeUuids }
-        writeSnapshot(SessionMetaSnapshot(lastActiveUuid = nextLast, entries = updated))
+        val staleRenameKeys = prefs.all.keys.filter { key ->
+            key.startsWith("rename_") && key.removePrefix("rename_") !in activeUuids
+        }
+        writeSnapshot(
+            SessionMetaSnapshot(lastActiveUuid = nextLast, entries = updated),
+            extraRemovals = staleRenameKeys,
+        )
     }
 
     private fun readSnapshot(): SessionMetaSnapshot {
         val raw = prefs.getString(KEY_META_SNAPSHOT, null) ?: return SessionMetaSnapshot()
-        return runCatching { json.decodeFromString<SessionMetaSnapshot>(raw) }.getOrElse { SessionMetaSnapshot() }
+        val decoded = runCatching { json.decodeFromString<SessionMetaSnapshot>(raw) }
+        if (decoded.isSuccess) return decoded.getOrThrow()
+
+        runCatching { Log.w(TAG, "Corrupted session meta JSON in $KEY_META_SNAPSHOT", decoded.exceptionOrNull()) }
+        val backupRaw = prefs.getString(KEY_META_BACKUP, null)
+        val recovered = backupRaw?.let { br -> runCatching { json.decodeFromString<SessionMetaSnapshot>(br) }.getOrNull() }
+        if (recovered != null) {
+            prefs.edit()
+                .putString(KEY_META_CORRUPT_RAW, raw)
+                .putString(KEY_META_SNAPSHOT, json.encodeToString(recovered))
+                .commit()
+            if (!corruptionNotified) {
+                corruptionNotified = true
+                onCorruptionDetected(raw, true)
+            }
+            return recovered
+        }
+
+        val forensicEditor = prefs.edit().putString(KEY_META_CORRUPT_RAW, raw)
+        if (backupRaw != null) {
+            forensicEditor.putString(KEY_META_CORRUPT_BACKUP_RAW, backupRaw)
+        }
+        forensicEditor.commit()
+        if (!corruptionNotified) {
+            corruptionNotified = true
+            onCorruptionDetected(raw, false)
+        }
+        return SessionMetaSnapshot()
     }
 
-    private fun writeSnapshot(snapshot: SessionMetaSnapshot) {
-        prefs.edit().putString(KEY_META_SNAPSHOT, json.encodeToString(snapshot)).apply()
+    private fun writeSnapshot(
+        snapshot: SessionMetaSnapshot,
+        extraRemovals: Collection<String> = emptyList(),
+    ) {
+        val encoded = json.encodeToString(snapshot)
+        val editor = prefs.edit()
+            .putString(KEY_META_SNAPSHOT, encoded)
+            .putString(KEY_META_BACKUP, encoded)
+        extraRemovals.forEach { editor.remove(it) }
+        editor.commit()
     }
 
     companion object {
+        private const val TAG = "SessionMetaStore"
         private const val KEY_META_SNAPSHOT = "session_meta_snapshot_v1"
+        private const val KEY_META_BACKUP = "session_meta_snapshot_v1_backup"
+        private const val KEY_META_CORRUPT_RAW = "session_meta_snapshot_v1_corrupt_raw"
+        private const val KEY_META_CORRUPT_BACKUP_RAW = "session_meta_snapshot_v1_corrupt_backup_raw"
     }
 }

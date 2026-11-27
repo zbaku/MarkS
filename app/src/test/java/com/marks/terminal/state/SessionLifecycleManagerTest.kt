@@ -1,5 +1,6 @@
 package com.marks.terminal.state
 
+import android.content.SharedPreferences
 import com.marks.terminal.service.ForegroundInfo
 import com.marks.terminal.service.NewSessionResult
 import com.marks.terminal.service.RootdSessionInfo
@@ -10,6 +11,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -111,5 +114,277 @@ class SessionLifecycleManagerTest {
         assertEquals(1, mgr.snapshotRecords().size)
         assertEquals(1, mgr.activeSessionId)
         assertEquals(null, store.get("uuid-2"))
+    }
+
+    @Test
+    fun killProtectsLastAliveSessionWhenExitedRecordsRemainAndSupportsMarkDetached() = runBlocking {
+        val backend = FakeDaemonBackend()
+        val store = InMemorySessionMetaStore()
+        val mgr = SessionLifecycleManager(backend, store)
+
+        mgr.ensureInitialSession(80, 24)
+        mgr.createSession(80, 24, "second")
+        // Mark session 2 EXITED_CLEAN while keeping it in records.
+        mgr.markExited(2, 0, 0)
+        assertEquals(SessionState.EXITED_CLEAN, mgr.getRecord(2)?.state)
+
+        // Trying to kill the ONLY alive session (id=1) MUST be blocked!
+        val protectedRes = mgr.killSession(1)
+        assertTrue(protectedRes is SessionLifecycleEvent.LastSessionProtected)
+        assertTrue(mgr.getRecord(1)?.isAlive == true)
+
+        // Cleaning up the exited session (id=2) succeeds.
+        val exitedKill = mgr.killSession(2)
+        assertTrue(exitedKill is SessionLifecycleEvent.SessionKilled)
+        assertNull(mgr.getRecord(2))
+
+        // markDetached reverts ATTACHING/RUNNING -> DETACHED without clobbering EXITED states.
+        mgr.markAttaching(1)
+        assertEquals(SessionState.ATTACHING, mgr.getRecord(1)?.state)
+        mgr.markDetached(1)
+        assertEquals(SessionState.DETACHED, mgr.getRecord(1)?.state)
+
+        // Reconcile reusing same numeric ID with a brand-new UUID must not inherit stale state/customName.
+        mgr.markAttached(1)
+        mgr.renameSession(1, "OldName")
+        mgr.reconcile(
+            listOf(RootdSessionInfo(1, "uuid-new", 3001, 80, 24, true, 0, 0, 0L, "bash")),
+            emptyMap(),
+        )
+        assertEquals(SessionState.DETACHED, mgr.getRecord(1)?.state)
+        assertNotEquals("OldName", mgr.getRecord(1)?.customName)
+    }
+
+    @Test
+    fun sharedPrefsMetaStore_recoversFromBackupPreservesForensicsAllowsRecoveryWritesAndCommitsLegacyRemovals() {
+        val backing = LinkedHashMap<String, Any?>()
+        val fakePrefs = object : SharedPreferences {
+            override fun getAll(): MutableMap<String, *> = LinkedHashMap(backing)
+            override fun getString(key: String?, defValue: String?): String? = backing[key] as? String ?: defValue
+            @Suppress("UNCHECKED_CAST")
+            override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+                backing[key] as? MutableSet<String> ?: defValues
+            override fun getInt(key: String?, defValue: Int): Int = backing[key] as? Int ?: defValue
+            override fun getLong(key: String?, defValue: Long): Long = backing[key] as? Long ?: defValue
+            override fun getFloat(key: String?, defValue: Float): Float = backing[key] as? Float ?: defValue
+            override fun getBoolean(key: String?, defValue: Boolean): Boolean = backing[key] as? Boolean ?: defValue
+            override fun contains(key: String?): Boolean = backing.containsKey(key)
+            override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+                private val pending = LinkedHashMap<String, Any?>()
+                private val removals = HashSet<String>()
+                private var clear = false
+                override fun putString(key: String?, value: String?) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) { removals.remove(key); pending[key] = values } }
+                override fun putInt(key: String?, value: Int) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putLong(key: String?, value: Long) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putFloat(key: String?, value: Float) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun remove(key: String?) = apply { if (key != null) { pending.remove(key); removals.add(key) } }
+                override fun clear() = apply { clear = true; pending.clear(); removals.clear() }
+                override fun commit(): Boolean {
+                    if (clear) backing.clear()
+                    removals.forEach { backing.remove(it) }
+                    backing.putAll(pending)
+                    return true
+                }
+                override fun apply() { commit() }
+            }
+            override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+            override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        }
+
+        val store1 = SharedPreferencesSessionMetaStore(fakePrefs)
+        store1.put(SessionMeta(uuid = "u1", customName = "数据库调试", pinned = true, lastCwd = "/var/log"))
+        store1.setLastActiveUuid("u1")
+        assertTrue(fakePrefs.contains("session_meta_snapshot_v1"))
+        assertTrue(fakePrefs.contains("session_meta_snapshot_v1_backup"))
+
+        // Scenario A: primary corrupt, backup valid -> seamless restore + corrupt quarantined
+        fakePrefs.edit().putString("session_meta_snapshot_v1", "{corrupt-primary").commit()
+        val alertsA = mutableListOf<Pair<String, Boolean>>()
+        val storeA = SharedPreferencesSessionMetaStore(fakePrefs) { raw, rec -> alertsA += raw to rec }
+        assertEquals("数据库调试", storeA.get("u1")?.customName)
+        assertEquals("u1", storeA.getLastActiveUuid())
+        assertEquals(listOf("{corrupt-primary" to true), alertsA)
+        assertEquals("{corrupt-primary", fakePrefs.getString("session_meta_snapshot_v1_corrupt_raw", null))
+        assertTrue(fakePrefs.getString("session_meta_snapshot_v1", "")!!.contains("数据库调试"))
+
+        // Scenario B: both primary and backup corrupt -> pure reads leave primary/backup untouched & archive forensics,
+        // while subsequent explicit writes persist normally via commit() instead of permanently silently dropping updates.
+        fakePrefs.edit()
+            .putString("session_meta_snapshot_v1", "{corrupt-both")
+            .putString("session_meta_snapshot_v1_backup", "{corrupt-backup")
+            .putString("rename_u-legacy-rm", "Legacy1")
+            .putString("rename_u-legacy-prune", "Legacy2")
+            .commit()
+        val alertsB = mutableListOf<Pair<String, Boolean>>()
+        val storeB = SharedPreferencesSessionMetaStore(fakePrefs) { raw, rec -> alertsB += raw to rec }
+        assertNull(storeB.get("u1"))
+        assertEquals(listOf("{corrupt-both" to false), alertsB)
+        assertEquals("{corrupt-both", fakePrefs.getString("session_meta_snapshot_v1", null))
+        assertEquals("{corrupt-both", fakePrefs.getString("session_meta_snapshot_v1_corrupt_raw", null))
+        assertEquals("{corrupt-backup", fakePrefs.getString("session_meta_snapshot_v1_corrupt_backup_raw", null))
+
+        storeB.put(SessionMeta(uuid = "u-recovered-write", customName = "恢复后新名"))
+        val storeBAfterRestart = SharedPreferencesSessionMetaStore(fakePrefs)
+        assertEquals("恢复后新名", storeBAfterRestart.get("u-recovered-write")?.customName)
+        assertEquals("{corrupt-both", fakePrefs.getString("session_meta_snapshot_v1_corrupt_raw", null))
+        assertEquals("{corrupt-backup", fakePrefs.getString("session_meta_snapshot_v1_corrupt_backup_raw", null))
+
+        // Scenario C: remove & pruneExcept synchronously clear legacy rename_* keys using commit(), even if apply() is dropped.
+        val syncBacking = LinkedHashMap<String, Any?>()
+        syncBacking["rename_u-drop-1"] = "OldName1"
+        syncBacking["rename_u-drop-2"] = "OldName2"
+        val noApplyPrefs = object : SharedPreferences {
+            override fun getAll(): MutableMap<String, *> = LinkedHashMap(syncBacking)
+            override fun getString(key: String?, defValue: String?): String? = syncBacking[key] as? String ?: defValue
+            @Suppress("UNCHECKED_CAST")
+            override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+                syncBacking[key] as? MutableSet<String> ?: defValues
+            override fun getInt(key: String?, defValue: Int): Int = syncBacking[key] as? Int ?: defValue
+            override fun getLong(key: String?, defValue: Long): Long = syncBacking[key] as? Long ?: defValue
+            override fun getFloat(key: String?, defValue: Float): Float = syncBacking[key] as? Float ?: defValue
+            override fun getBoolean(key: String?, defValue: Boolean): Boolean = syncBacking[key] as? Boolean ?: defValue
+            override fun contains(key: String?): Boolean = syncBacking.containsKey(key)
+            override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+                private val pending = LinkedHashMap<String, Any?>()
+                private val removals = HashSet<String>()
+                private var clear = false
+                override fun putString(key: String?, value: String?) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) { removals.remove(key); pending[key] = values } }
+                override fun putInt(key: String?, value: Int) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putLong(key: String?, value: Long) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putFloat(key: String?, value: Float) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun remove(key: String?) = apply { if (key != null) { pending.remove(key); removals.add(key) } }
+                override fun clear() = apply { clear = true; pending.clear(); removals.clear() }
+                override fun commit(): Boolean {
+                    if (clear) syncBacking.clear()
+                    removals.forEach { syncBacking.remove(it) }
+                    syncBacking.putAll(pending)
+                    return true
+                }
+                override fun apply() {
+                    // Intentionally no-op to simulate SIGKILL before async apply() flushes!
+                }
+            }
+            override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+            override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        }
+        val syncStore = SharedPreferencesSessionMetaStore(noApplyPrefs)
+        syncStore.remove("u-drop-1")
+        assertNull(syncStore.get("u-drop-1"))
+        assertFalse(noApplyPrefs.contains("rename_u-drop-1"))
+        syncStore.pruneExcept(emptySet())
+        assertNull(syncStore.get("u-drop-2"))
+        assertFalse(noApplyPrefs.contains("rename_u-drop-2"))
+    }
+
+    @Test
+    fun boundedSessionReconnect_reattachesImmediatelyWhenLiveSessionDrops() = runBlocking {
+        val delays = mutableListOf<Long>()
+        var attachCalls = 0
+        val outcome = executeBoundedSessionReconnect(
+            isAlreadyAttached = { false },
+            queryDaemonInfo = {
+                RootdSessionInfo(1, "uuid-1", 1001, 80, 24, true, 0, 0, 4096L, "bash")
+            },
+            tryAttach = {
+                attachCalls++
+                "fresh-session"
+            },
+            delayFn = { delays += it },
+        )
+        assertEquals(SessionReconnectOutcome.Reattached("fresh-session"), outcome)
+        assertEquals(1, attachCalls)
+        assertTrue(delays.isEmpty())
+    }
+
+    @Test
+    fun boundedSessionReconnect_retriesWithBackoffAndRecoversOnThirdAttempt() = runBlocking {
+        val delays = mutableListOf<Long>()
+        var attachCalls = 0
+        val outcome = executeBoundedSessionReconnect(
+            isAlreadyAttached = { false },
+            queryDaemonInfo = {
+                RootdSessionInfo(1, "uuid-1", 1001, 80, 24, true, 0, 0, 8192L, "agy")
+            },
+            tryAttach = {
+                attachCalls++
+                if (attachCalls < 3) null else "recovered-session"
+            },
+            delayFn = { delays += it },
+        )
+        assertEquals(SessionReconnectOutcome.Reattached("recovered-session"), outcome)
+        assertEquals(3, attachCalls)
+        assertEquals(listOf(150L, 500L), delays)
+    }
+
+    @Test
+    fun boundedSessionReconnect_stopsImmediatelyWhenSessionExitsMidRetry() = runBlocking {
+        val delays = mutableListOf<Long>()
+        var queryCalls = 0
+        var attachCalls = 0
+        val outcome = executeBoundedSessionReconnect(
+            isAlreadyAttached = { false },
+            queryDaemonInfo = {
+                queryCalls++
+                if (queryCalls == 1) {
+                    RootdSessionInfo(1, "uuid-1", 1001, 80, 24, true, 0, 0, 1024L, "bash")
+                } else {
+                    RootdSessionInfo(1, "uuid-1", 1001, 80, 24, false, 137, 9, 1024L, "bash")
+                }
+            },
+            tryAttach = {
+                attachCalls++
+                null
+            },
+            delayFn = { delays += it },
+        )
+        assertEquals(SessionReconnectOutcome.Exited(137, 9), outcome)
+        assertEquals(1, attachCalls)
+        assertEquals(listOf(150L), delays)
+    }
+
+    @Test
+    fun boundedSessionReconnect_returnsDetachedAfterExhaustingRetries() = runBlocking {
+        val delays = mutableListOf<Long>()
+        var attachCalls = 0
+        val outcome = executeBoundedSessionReconnect(
+            isAlreadyAttached = { false },
+            queryDaemonInfo = {
+                RootdSessionInfo(1, "uuid-1", 1001, 80, 24, true, 0, 0, 2048L, "bash")
+            },
+            tryAttach = {
+                attachCalls++
+                null
+            },
+            delayFn = { delays += it },
+        )
+        assertEquals(SessionReconnectOutcome.Detached, outcome)
+        assertEquals(4, attachCalls)
+        assertEquals(listOf(150L, 500L, 1500L), delays)
+    }
+
+    @Test
+    fun boundedSessionReconnect_shortCircuitsWhenAlreadyReattachedConcurrently() = runBlocking {
+        val delays = mutableListOf<Long>()
+        var attachedAlready = false
+        var attachCalls = 0
+        val outcome = executeBoundedSessionReconnect(
+            isAlreadyAttached = { attachedAlready },
+            queryDaemonInfo = {
+                RootdSessionInfo(1, "uuid-1", 1001, 80, 24, true, 0, 0, 2048L, "bash")
+            },
+            tryAttach = {
+                attachCalls++
+                attachedAlready = true
+                null
+            },
+            delayFn = { delays += it },
+        )
+        assertEquals(SessionReconnectOutcome.AlreadyAttached, outcome)
+        assertEquals(1, attachCalls)
+        assertEquals(listOf(150L), delays)
     }
 }

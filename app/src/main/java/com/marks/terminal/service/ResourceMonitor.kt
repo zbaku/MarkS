@@ -23,7 +23,7 @@ data class ResourceSnapshot(
  */
 object ResourceMonitor {
     const val MAX_SESSIONS = 16
-    const val PTY_RING_BYTES_PER_SESSION = 2L * 1024L * 1024L
+    const val PTY_RING_BYTES_PER_SESSION = 8L * 1024L * 1024L
     const val WARN_VT_RESIDENT_BYTES = 128L * 1024L * 1024L
     const val WARN_FREE_DISK_BYTES = 256L * 1024L * 1024L
 

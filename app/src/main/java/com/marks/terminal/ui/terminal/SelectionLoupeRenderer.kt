@@ -65,6 +65,7 @@ class SelectionLoupeRenderer(
         dp: Float,
         anchor: SelectionAnchorRect,
         previewHighlightOnly: Boolean,
+        gridOriginY: Float = 0f,
     ) {
         if (!anchor.hasSelection || !anchor.isDragging || viewWidth <= 0 || viewHeight <= 0) return
 
@@ -114,7 +115,7 @@ class SelectionLoupeRenderer(
         val minCol = (centerCol - halfSpanCols).coerceAtLeast(0)
         val maxCol = (centerCol + halfSpanCols).coerceAtMost(snap.cols - 1)
 
-        val rTop = r * cellH
+        val rTop = gridOriginY + r * cellH
         val rBase = rTop + baselineOffset
         for (c in minCol..maxCol) {
             val flags = snap.cellFlags(r, c)

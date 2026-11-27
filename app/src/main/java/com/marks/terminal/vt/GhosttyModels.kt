@@ -111,6 +111,8 @@ class TerminalSnapshot(val buffer: ByteBuffer) {
     private fun cellByteOffset(row: Int, col: Int): Int = rowByteOffset(row) + 4 + col * CELL_BYTES
 
     fun isRowDirty(row: Int): Boolean = (buffer.getInt(rowByteOffset(row)) and 1) != 0
+    fun isRowWrapped(row: Int): Boolean = (buffer.getInt(rowByteOffset(row)) and (1 shl 16)) != 0
+    fun isRowWrapContinuation(row: Int): Boolean = (buffer.getInt(rowByteOffset(row)) and (1 shl 17)) != 0
     fun cellCodepointOrPool(row: Int, col: Int): Int = buffer.getInt(cellByteOffset(row, col))
     fun cellFgArgb(row: Int, col: Int): Int = buffer.getInt(cellByteOffset(row, col) + 4)
     fun cellBgArgb(row: Int, col: Int): Int = buffer.getInt(cellByteOffset(row, col) + 8)

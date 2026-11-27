@@ -72,6 +72,18 @@ class TerminalSelectionControllerTest {
             SelectionHandleHit.NONE,
             TerminalSelectionController.hitTestHandle(10f, 10f, anchor, hitRadius, dpScale),
         )
+
+        // Bottom-row upward flip & right-edge inward flip (viewW=250, viewH=230, rowTop=200, lh=20)
+        // Start flips up and left: (100 - 13 = 87, 200 - 13 = 187)
+        assertEquals(
+            SelectionHandleHit.START,
+            TerminalSelectionController.hitTestHandle(87f, 187f, anchor, hitRadius, dpScale, viewW = 250, viewH = 230),
+        )
+        // End at 240 flips up and inward left (since 240 + 26 > 250): (240 - 13 = 227, 200 - 13 = 187)
+        assertEquals(
+            SelectionHandleHit.END,
+            TerminalSelectionController.hitTestHandle(227f, 187f, anchor, hitRadius, dpScale, viewW = 250, viewH = 230),
+        )
     }
 
     @Test
@@ -107,5 +119,36 @@ class TerminalSelectionControllerTest {
 
         ctrl.clear(session = null)
         assertFalse(ctrl.anchor.hasSelection)
+    }
+
+    @Test
+    fun maxSelectableRow_clampsToCursorAndLastWrittenContentRow() {
+        fun makeSnap(cols: Int, rows: Int, cursorY: Int, isAlt: Boolean, scrolledOff: Boolean, nonBlankRows: Set<Int>): TerminalSnapshot {
+            val buf = TerminalSnapshot.allocateDirect(cols = cols, rows = rows)
+            buf.putInt(0, cols)
+            buf.putInt(4, rows)
+            buf.putInt(24, cursorY)
+            var cFlags = 0
+            if (isAlt) cFlags = cFlags or (1 shl 12)
+            buf.putInt(28, cFlags)
+            buf.putInt(36, if (scrolledOff) rows + 10 else rows)
+            buf.putInt(40, if (scrolledOff) 0 else 0)
+            buf.putInt(44, rows)
+            for (r in nonBlankRows) {
+                val rowOff = TerminalSnapshot.HEADER_BYTES + r * (4 + cols * TerminalSnapshot.CELL_BYTES)
+                val cellOff = rowOff + 4
+                buf.putInt(cellOff, 'x'.code)
+            }
+            return TerminalSnapshot(buf)
+        }
+
+        // Only row 0 has prompt text and cursorY=0 out of 30 rows -> maxSelectableRow is 0
+        assertEquals(0, TerminalSelectionController.maxSelectableRow(makeSnap(20, 30, 0, false, false, setOf(0)), 30))
+        // Content up to row 3, cursor on row 4 -> maxSelectableRow is 4
+        assertEquals(4, TerminalSelectionController.maxSelectableRow(makeSnap(20, 30, 4, false, false, setOf(0, 3)), 30))
+        // Alt screen allows full viewport rows
+        assertEquals(29, TerminalSelectionController.maxSelectableRow(makeSnap(20, 30, 0, true, false, setOf(0)), 30))
+        // Scrolled off bottom allows full viewport rows
+        assertEquals(29, TerminalSelectionController.maxSelectableRow(makeSnap(20, 30, 0, false, true, setOf(0)), 30))
     }
 }

@@ -5,6 +5,8 @@
 #define _GNU_SOURCE
 #endif
 
+#include "marks_vt_utf8.h"
+
 #include <android/log.h>
 #include <ghostty/vt.h>
 #include <jni.h>
@@ -50,6 +52,7 @@ typedef struct {
     GhosttySelectionGestureEvent sel_deep_press;
     GhosttySearch search;
     char *search_needle;
+    size_t search_needle_len;
     bool search_case_sensitive;
 
     pthread_mutex_t lock;
@@ -63,11 +66,14 @@ typedef struct {
     int sock_fd;
     pthread_t reader_thread;
     bool reader_started;
-    volatile bool stop_requested;
+    _Atomic bool stop_requested;
+    _Atomic bool socket_alive;
+    _Atomic bool closed_notified;
 
-    volatile bool render_hold;
-    uint64_t hold_start_ns;
+    _Atomic bool render_hold;
+    _Atomic uint64_t hold_start_ns;
     _Atomic bool frame_dirty_notified;
+    bool has_packed_snapshot;
 
     JavaVM *jvm;
     jobject listener_ref;
@@ -90,7 +96,9 @@ int vt_write_all_fd(int fd, const uint8_t *data, size_t len);
 JNIEnv *vt_get_jni_env(marks_vt_session_t *s, bool *did_attach);
 void vt_release_jni_env(marks_vt_session_t *s, bool did_attach);
 jstring vt_new_jstring_utf8_len(JNIEnv *env, const uint8_t *ptr, size_t len);
+uint8_t *vt_jstring_to_utf8(JNIEnv *env, jstring jstr, size_t *out_len);
 void vt_notify_frame_dirty(marks_vt_session_t *s);
+void vt_mark_socket_closed_and_notify(marks_vt_session_t *s, JNIEnv *existing_env);
 void vt_configure_terminal(marks_vt_session_t *s);
 
 // Callbacks registration (marks_vt_callbacks.c)

@@ -23,7 +23,8 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeEncodeKey(
     (void)clazz;
     marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
     if (!s) return NULL;
-    const char *utf = utf8_text ? (*env)->GetStringUTFChars(env, utf8_text, NULL) : NULL;
+    size_t utf_len = 0;
+    uint8_t *utf = vt_jstring_to_utf8(env, utf8_text, &utf_len);
 
     pthread_mutex_lock(&s->lock);
     ghostty_key_encoder_set_from_terminal(s->key_encoder, s->terminal);
@@ -31,21 +32,30 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeEncodeKey(
     ghostty_key_event_set_key(s->key_event, (GhosttyKey)key_code);
     ghostty_key_event_set_mods(s->key_event, (GhosttyMods)mods);
     ghostty_key_event_set_unshifted_codepoint(s->key_event, (uint32_t)unshifted_cp);
-    GhosttyString ks = { .ptr = (const uint8_t *)(utf && *utf ? utf : NULL), .len = (utf && *utf) ? strlen(utf) : 0 };
+    GhosttyString ks = { .ptr = (utf && utf_len > 0) ? utf : NULL, .len = (utf && utf_len > 0) ? utf_len : 0 };
     ghostty_key_event_set_utf8(s->key_event, ks);
 
-    uint8_t buf[128];
+    uint8_t buf[2048];
     size_t written = 0;
     GhosttyResult res = ghostty_key_encoder_encode(s->key_encoder, s->key_event, buf, sizeof(buf), &written);
     pthread_mutex_unlock(&s->lock);
 
-    if (utf) (*env)->ReleaseStringUTFChars(env, utf8_text, utf);
+    free(utf);
     if (res != GHOSTTY_SUCCESS || written == 0) return NULL;
 
     if (write_to_pty) {
+        bool had_sock = false;
+        int wrc = 0;
         pthread_mutex_lock(&s->write_lock);
-        if (s->sock_fd >= 0) vt_write_all_fd(s->sock_fd, buf, written);
+        if (s->sock_fd >= 0) {
+            had_sock = true;
+            wrc = vt_write_all_fd(s->sock_fd, buf, written);
+        }
         pthread_mutex_unlock(&s->write_lock);
+        if (had_sock && wrc < 0) {
+            vt_mark_socket_closed_and_notify(s, env);
+            return NULL;
+        }
     }
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)written);
     if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)written, (const jbyte *)buf);
@@ -63,12 +73,14 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeEncodeMouse(
 
     pthread_mutex_lock(&s->lock);
     ghostty_mouse_encoder_set_from_terminal(s->mouse_encoder, s->terminal);
+    uint32_t cw = s->cell_w > 0 ? s->cell_w : 1;
+    uint32_t ch = s->cell_h > 0 ? s->cell_h : 1;
     GhosttyMouseEncoderSize sz = {
         .size = sizeof(GhosttyMouseEncoderSize),
-        .screen_width = (uint32_t)(screen_w > 0 ? screen_w : s->cols),
-        .screen_height = (uint32_t)(screen_h > 0 ? screen_h : s->rows),
-        .cell_width = 1,
-        .cell_height = 1,
+        .screen_width = (uint32_t)(screen_w > 0 ? (uint32_t)screen_w : (uint32_t)s->cols * cw),
+        .screen_height = (uint32_t)(screen_h > 0 ? (uint32_t)screen_h : (uint32_t)s->rows * ch),
+        .cell_width = cw,
+        .cell_height = ch,
     };
     ghostty_mouse_encoder_set(s->mouse_encoder, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &sz);
     ghostty_mouse_event_set_action(s->mouse_event, (GhosttyMouseAction)action);
@@ -77,16 +89,25 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeEncodeMouse(
     ghostty_mouse_event_set_mods(s->mouse_event, (GhosttyMods)mods);
     ghostty_mouse_event_set_position(s->mouse_event, (GhosttyMousePosition){ .x = x_px, .y = y_px });
 
-    uint8_t buf[128];
+    uint8_t buf[2048];
     size_t written = 0;
     GhosttyResult res = ghostty_mouse_encoder_encode(s->mouse_encoder, s->mouse_event, buf, sizeof(buf), &written);
     pthread_mutex_unlock(&s->lock);
 
     if (res != GHOSTTY_SUCCESS || written == 0) return NULL;
     if (write_to_pty) {
+        bool had_sock = false;
+        int wrc = 0;
         pthread_mutex_lock(&s->write_lock);
-        if (s->sock_fd >= 0) vt_write_all_fd(s->sock_fd, buf, written);
+        if (s->sock_fd >= 0) {
+            had_sock = true;
+            wrc = vt_write_all_fd(s->sock_fd, buf, written);
+        }
         pthread_mutex_unlock(&s->write_lock);
+        if (had_sock && wrc < 0) {
+            vt_mark_socket_closed_and_notify(s, env);
+            return NULL;
+        }
     }
     jbyteArray arr = (*env)->NewByteArray(env, (jsize)written);
     if (arr) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)written, (const jbyte *)buf);
@@ -113,17 +134,62 @@ static jboolean paste_mime_impl(marks_vt_session_t *s, const char *mime_str, siz
     return (rc == GHOSTTY_SUCCESS && pasted) ? JNI_TRUE : JNI_FALSE;
 }
 
+static bool is_plain_single_line_utf8(const uint8_t *data, size_t len) {
+    if (!data || len == 0) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (data[i] < 0x20 || data[i] == 0x7F) return false;
+    }
+    return true;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_marks_terminal_vt_GhosttyNative_nativePasteText(
     JNIEnv *env, jclass clazz, jlong handle, jstring text, jboolean is_clipboard) {
     (void)clazz;
     marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
     if (!s || !text) return JNI_FALSE;
-    const char *utf = (*env)->GetStringUTFChars(env, text, NULL);
-    jsize utf_len = (*env)->GetStringUTFLength(env, text);
+    size_t utf_len = 0;
+    uint8_t *utf = vt_jstring_to_utf8(env, text, &utf_len);
     if (!utf) return JNI_FALSE;
-    jboolean ok = paste_mime_impl(s, "text/plain", 10, (const uint8_t *)utf, (size_t)utf_len, is_clipboard == JNI_TRUE);
-    (*env)->ReleaseStringUTFChars(env, text, utf);
+
+    if (is_clipboard == JNI_FALSE && is_plain_single_line_utf8(utf, utf_len)) {
+        bool direct_plain = false;
+        pthread_mutex_lock(&s->lock);
+        GhosttyTerminalScreen screen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        GhosttyTerminalModeConfig paste_evt_mode = {
+            .mode = GHOSTTY_MODE_KITTY_PASTE_EVENTS,
+            .value = false,
+        };
+        ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
+        ghostty_terminal_get(s->terminal, GHOSTTY_TERMINAL_DATA_MODE, &paste_evt_mode);
+        if (screen == GHOSTTY_TERMINAL_SCREEN_PRIMARY && !paste_evt_mode.value) {
+            direct_plain = true;
+        }
+        pthread_mutex_unlock(&s->lock);
+
+        if (direct_plain) {
+            bool had_sock = false;
+            int rc = -1;
+            pthread_mutex_lock(&s->write_lock);
+            if (s->sock_fd >= 0) {
+                had_sock = true;
+                rc = vt_write_all_fd(s->sock_fd, utf, utf_len);
+            }
+            pthread_mutex_unlock(&s->write_lock);
+            if (rc == 0) {
+                free(utf);
+                return JNI_TRUE;
+            }
+            if (had_sock && rc < 0) {
+                vt_mark_socket_closed_and_notify(s, env);
+                free(utf);
+                return JNI_FALSE;
+            }
+        }
+    }
+
+    jboolean ok = paste_mime_impl(s, "text/plain", 10, utf, utf_len, is_clipboard == JNI_TRUE);
+    free(utf);
     return ok;
 }
 
@@ -172,6 +238,10 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeSelectionGesture(
     marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
     if (!s) return JNI_FALSE;
     pthread_mutex_lock(&s->lock);
+    if (s->cols == 0 || s->rows == 0) {
+        pthread_mutex_unlock(&s->lock);
+        return JNI_FALSE;
+    }
     GhosttySelectionGestureEvent ev = NULL;
     switch (event_type) {
         case GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS:      ev = s->sel_press; break;
@@ -277,6 +347,30 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeSelectWordAt(
         sel = (GhosttySelection){ .start = ref, .end = ref, .rectangle = false };
     }
     GhosttyResult rc = ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+    pthread_mutex_unlock(&s->lock);
+    if (rc == GHOSTTY_SUCCESS) { vt_notify_frame_dirty(s); return JNI_TRUE; }
+    return JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_marks_terminal_vt_GhosttyNative_nativeSelectRange(
+    JNIEnv *env, jclass clazz, jlong handle, jint start_col, jint start_row, jint end_col, jint end_row) {
+    (void)env; (void)clazz;
+    marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
+    if (!s) return JNI_FALSE;
+    pthread_mutex_lock(&s->lock);
+    GhosttyGridRef start_ref = {0}, end_ref = {0};
+    if (!resolve_viewport_ref(s, start_col, start_row, &start_ref) ||
+        !resolve_viewport_ref(s, end_col, end_row, &end_ref)) {
+        pthread_mutex_unlock(&s->lock);
+        return JNI_FALSE;
+    }
+    GhosttySelection sel = { .start = start_ref, .end = end_ref, .rectangle = false };
+    GhosttySelection ordered = sel;
+    if (ghostty_terminal_selection_ordered(s->terminal, &sel, GHOSTTY_SELECTION_ORDER_FORWARD, &ordered) != GHOSTTY_SUCCESS) {
+        ordered = sel;
+    }
+    GhosttyResult rc = ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &ordered);
     pthread_mutex_unlock(&s->lock);
     if (rc == GHOSTTY_SUCCESS) { vt_notify_frame_dirty(s); return JNI_TRUE; }
     return JNI_FALSE;

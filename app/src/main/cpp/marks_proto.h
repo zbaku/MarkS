@@ -12,6 +12,7 @@
 #define MARKS_HOST_EXEC_SOCK_CONTAINER "/run/marks/host-exec.sock"
 #define MARKS_BRIDGE_SOCK_CONTAINER    "/run/marks/bridge/app-bridge.sock"
 #define MARKS_MAX_FRAME_PAYLOAD        (4u * 1024u * 1024u)
+#define MARKS_HOSTEXEC_MAX_ARGC        256u
 #define MARKS_BRIDGE_MAGIC             0x4D4B4232u // "MKB2"
 #define MARKS_BRIDGE_MAX_JSON          (256u * 1024u)
 #define MARKS_BRIDGE_MAX_BINARY        (16u * 1024u * 1024u)

@@ -89,6 +89,8 @@ fun SelectionPopup(
     onClear: () -> Unit,
     onResetTerminal: () -> Unit,
     onSearch: () -> Unit,
+    onCut: () -> Unit = {},
+    onDelete: () -> Unit = {},
 ) {
     if (!anchor.hasSelection || anchor.isDragging || containerW <= 0 || containerH <= 0) return
 
@@ -98,6 +100,7 @@ fun SelectionPopup(
     var popupH by remember { mutableIntStateOf(with(density) { 38.dp.roundToPx() }) }
 
     val layout = with(density) {
+        val bottomFlipped = anchor.endY + anchor.lineHeight + 14.dp.toPx() > containerH
         computeSelectionPopupLayout(
             anchor = anchor,
             containerW = containerW.toFloat(),
@@ -105,7 +108,7 @@ fun SelectionPopup(
             popupW = popupW.toFloat(),
             popupH = popupH.toFloat(),
             marginPx = 8.dp.toPx(),
-            gapAbovePx = 12.dp.toPx(),
+            gapAbovePx = if (bottomFlipped) 24.dp.toPx() else 12.dp.toPx(),
             gapBelowPx = 24.dp.toPx(),
         )
     }
@@ -136,6 +139,12 @@ fun SelectionPopup(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 PopupActionButton("复制", primary = true) { showMore = false; onCopy() }
+                if (anchor.canEditSelection) {
+                    PopupDivider()
+                    PopupActionButton("剪切", primary = false) { showMore = false; onCut() }
+                    PopupDivider()
+                    PopupActionButton("删除", primary = false) { showMore = false; onDelete() }
+                }
                 PopupDivider()
                 PopupActionButton("粘贴", primary = false) { showMore = false; onPaste() }
                 PopupDivider()
@@ -184,11 +193,15 @@ fun SelectionPopup(
         }
 
         if (showMore) {
-            val menuY = popupH + with(density) { 6.dp.roundToPx() }
+            var moreMenuH by remember { mutableIntStateOf(with(density) { 144.dp.roundToPx() }) }
+            val gapPx = with(density) { 6.dp.roundToPx() }
+            val openBelowY = layout.y.roundToInt() + popupH + gapPx
+            val menuY = if (openBelowY + moreMenuH > containerH) -(moreMenuH + gapPx) else popupH + gapPx
             val menuX = max(0, popupW - with(density) { 114.dp.roundToPx() })
             Column(
                 modifier = Modifier
                     .offset { IntOffset(menuX, menuY) }
+                    .onSizeChanged { moreMenuH = it.height }
                     .widthIn(min = 114.dp)
                     .shadow(16.dp, pillShape, clip = false)
                     .clip(pillShape)

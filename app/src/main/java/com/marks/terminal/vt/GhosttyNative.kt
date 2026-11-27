@@ -167,6 +167,7 @@ object GhosttyNative {
 
     @JvmStatic external fun nativeDestroy(handle: Long)
     @JvmStatic external fun nativeAttachSocketFd(handle: Long, sockFd: Int): Boolean
+    @JvmStatic external fun nativeIsSocketAlive(handle: Long): Boolean
     @JvmStatic external fun nativeFeedBytes(handle: Long, data: ByteArray, offset: Int, len: Int)
     @JvmStatic external fun nativeWriteBytes(handle: Long, data: ByteArray): Boolean
     @JvmStatic external fun nativeResize(handle: Long, cols: Int, rows: Int, cellW: Int, cellH: Int)
@@ -216,6 +217,7 @@ object GhosttyNative {
     @JvmStatic external fun nativeSelectWordAt(handle: Long, col: Int, row: Int): Boolean
     @JvmStatic external fun nativeMoveSelectionHandle(handle: Long, moveStart: Boolean, col: Int, row: Int): Int
     @JvmStatic external fun nativeSelectAll(handle: Long): Boolean
+    @JvmStatic external fun nativeSelectRange(handle: Long, startCol: Int, startRow: Int, endCol: Int, endRow: Int): Boolean
     @JvmStatic external fun nativeIsRenderHeld(handle: Long): Boolean
 
     @JvmStatic external fun nativeSearchStart(handle: Long, query: String?, caseSensitive: Boolean): Boolean

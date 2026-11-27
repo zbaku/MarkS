@@ -59,6 +59,7 @@ fun ContainerManageSheet(
     onRestoreBackup: (String) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    isBusy: Boolean = false,
 ) {
     var pendingReset by remember { mutableStateOf<ResetConfirmKind?>(null) }
     var pendingRestoreId by remember { mutableStateOf<String?>(null) }
@@ -94,11 +95,20 @@ fun ContainerManageSheet(
             )
         }
 
+        if (isBusy) {
+            Text(
+                text = "正在执行容器或备份操作，请稍候…",
+                fontSize = 11.5.sp,
+                color = Color(0xFF93C5FD),
+            )
+        }
+
         ActionRow(
             title = "重建基础系统（保留用户数据）",
             subtitle = "重解 Ubuntu 根文件，保留 /root /home /usr/local",
             titleColor = Color(0xFFE2E8F0),
             shape = rowShape,
+            enabled = !isBusy,
             onClick = { pendingReset = ResetConfirmKind.REBUILD_BASE },
         )
         ActionRow(
@@ -106,6 +116,7 @@ fun ContainerManageSheet(
             subtitle = "重配 MarkS 包装命令与环境，不删项目数据",
             titleColor = Color(0xFFE2E8F0),
             shape = rowShape,
+            enabled = !isBusy,
             onClick = { pendingReset = ResetConfirmKind.RESTORE_DEFAULT },
         )
         ActionRow(
@@ -113,6 +124,7 @@ fun ContainerManageSheet(
             subtitle = "重建系统并清空持久化数据（永不动 /sdcard）",
             titleColor = Color(0xFFFCA5A5),
             shape = rowShape,
+            enabled = !isBusy,
             onClick = { pendingReset = ResetConfirmKind.CLEAR_ALL },
         )
 
@@ -126,6 +138,7 @@ fun ContainerManageSheet(
                 label = "创建完整备份",
                 bg = Color(0xFF203047),
                 fg = Color(0xFFD9ECFF),
+                enabled = !isBusy,
                 onClick = { onCreateBackup(true) },
                 modifier = Modifier.weight(1f),
             )
@@ -133,6 +146,7 @@ fun ContainerManageSheet(
                 label = "仅备份配置",
                 bg = Color(0xFF21242E),
                 fg = Color(0xFFD6DCE6),
+                enabled = !isBusy,
                 onClick = { onCreateBackup(false) },
                 modifier = Modifier.weight(1f),
             )
@@ -175,7 +189,7 @@ fun ContainerManageSheet(
                             color = Color(0xFF93C5FD),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { onVerifyBackup(b.id) }
+                                .clickable(enabled = !isBusy) { onVerifyBackup(b.id) }
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                         Text(
@@ -184,7 +198,7 @@ fun ContainerManageSheet(
                             color = Color(0xFF34D399),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { pendingRestoreId = b.id }
+                                .clickable(enabled = !isBusy) { pendingRestoreId = b.id }
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
@@ -197,7 +211,7 @@ fun ContainerManageSheet(
         val (title, body, confirmText) = when (kind) {
             ResetConfirmKind.REBUILD_BASE -> Triple(
                 "确认重建基础系统？",
-                "将停止会话并重解 Ubuntu 26.04.1 基础根文件系统，/root、/home、/usr/local 持久化数据与 /sdcard 均会保留。",
+                "将停止会话并重解 Ubuntu 26.04 LTS 根文件系统，/root、/home、/usr/local 持久化数据与 /sdcard 均会保留。",
                 "重建系统",
             )
             ResetConfirmKind.RESTORE_DEFAULT -> Triple(
@@ -256,6 +270,7 @@ private fun ActionRow(
     subtitle: String,
     titleColor: Color,
     shape: RoundedCornerShape,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     Column(
@@ -263,10 +278,10 @@ private fun ActionRow(
             .fillMaxWidth()
             .clip(shape)
             .background(Color(0xFF21242E))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
-        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = titleColor)
+        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (enabled) titleColor else titleColor.copy(alpha = 0.45f))
         Text(subtitle, fontSize = 11.sp, color = Color(0xFF8B93A3))
     }
 }
@@ -276,6 +291,7 @@ private fun MiniPillButton(
     label: String,
     bg: Color,
     fg: Color,
+    enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -286,9 +302,9 @@ private fun MiniPillButton(
             .clip(shape)
             .background(bg)
             .border(1.dp, Color(0x14FFFFFF), shape)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(vertical = 10.dp),
     ) {
-        Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = fg)
+        Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (enabled) fg else fg.copy(alpha = 0.45f))
     }
 }

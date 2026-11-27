@@ -9,6 +9,11 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class AndroidBridgeProtocolTest {
 
@@ -81,6 +86,30 @@ class AndroidBridgeProtocolTest {
         }.exceptionOrNull() as BridgeProtocolException
         assertEquals("ERR_PAYLOAD_TOO_LARGE", hugeText.errorCode)
 
+        val hugeTextUpper = runCatching {
+            AndroidBridgeProtocol.readRequestFrame(
+                ByteArrayInputStream(
+                    packRequest(
+                        req = BridgeRequest(operation = "clip_set", payload_type = "TEXT/plain"),
+                        overrideBinLen = AndroidBridgeProtocol.MAX_TEXT_BYTES + 1,
+                    ),
+                ),
+            )
+        }.exceptionOrNull() as BridgeProtocolException
+        assertEquals("ERR_PAYLOAD_TOO_LARGE", hugeTextUpper.errorCode)
+
+        val hugeTextMixed = runCatching {
+            AndroidBridgeProtocol.readRequestFrame(
+                ByteArrayInputStream(
+                    packRequest(
+                        req = BridgeRequest(operation = "clip_set", payload_type = " Text/HTML "),
+                        overrideBinLen = AndroidBridgeProtocol.MAX_TEXT_BYTES + 1,
+                    ),
+                ),
+            )
+        }.exceptionOrNull() as BridgeProtocolException
+        assertEquals("ERR_PAYLOAD_TOO_LARGE", hugeTextMixed.errorCode)
+
         val hugeBin = runCatching {
             AndroidBridgeProtocol.readRequestFrame(
                 ByteArrayInputStream(
@@ -110,5 +139,90 @@ class AndroidBridgeProtocolTest {
 
         now += 6_000L
         assertNull(cache.get("r4"))
+    }
+
+    @Test
+    fun idempotencyCacheExpiresTtlEvenWhenAccessedFrequentlyBehindNewerEntries() {
+        var now = 0L
+        val ttl = 5 * 60_000L
+        val cache = BridgeIdempotencyCache(maxEntries = 16, ttlMs = ttl, clockMs = { now })
+        cache.put("x", BridgeHandlerOutcome(BridgeResponse(request_id = "x", ok = true, message = "stale-x")))
+
+        // Frequent gets move "x" behind "y" in access-order LinkedHashMap without refreshing savedAtMs.
+        now = 2 * 60_000L
+        assertEquals("stale-x", cache.get("x")?.response?.message)
+        now = 4 * 60_000L
+        assertEquals("stale-x", cache.get("x")?.response?.message)
+        now = 4 * 60_000L + 30_000L
+        cache.put("y", BridgeHandlerOutcome(BridgeResponse(request_id = "y", ok = true, message = "fresh-y")))
+        assertEquals("stale-x", cache.get("x")?.response?.message)
+
+        // At t=6m, "x" (>5m old) MUST expire even though "y" (<5m old) sits ahead of it in iterator order.
+        now = 6 * 60_000L
+        assertNull(cache.get("x"))
+        assertEquals("fresh-y", cache.get("y")?.response?.message)
+
+        val recomputed = AtomicInteger(0)
+        val freshX = cache.getOrExecute("x") {
+            recomputed.incrementAndGet()
+            BridgeHandlerOutcome(BridgeResponse(request_id = "x", ok = true, message = "fresh-x"))
+        }
+        assertEquals(1, recomputed.get())
+        assertEquals("fresh-x", freshX.response.message)
+    }
+
+    @Test
+    fun idempotencyCacheGetOrExecuteDeduplicatesConcurrentCallsAndSkipsFailures() {
+        val cache = BridgeIdempotencyCache()
+        val execCount = AtomicInteger(0)
+        val pool = Executors.newFixedThreadPool(4)
+        val gate = CountDownLatch(1)
+
+        val futures = (0 until 4).map {
+            pool.submit<BridgeHandlerOutcome> {
+                gate.await()
+                cache.getOrExecute("dup-1") {
+                    execCount.incrementAndGet()
+                    Thread.sleep(40L)
+                    BridgeHandlerOutcome(BridgeResponse(request_id = "dup-1", ok = true, message = "once"))
+                }
+            }
+        }
+        gate.countDown()
+        val outcomes = futures.map { it.get(5, TimeUnit.SECONDS) }
+        assertEquals(1, execCount.get())
+        outcomes.forEach { assertEquals("once", it.response.message) }
+
+        // Failed response must not be cached.
+        val failCount = AtomicInteger(0)
+        val rFail1 = cache.getOrExecute("fail-1") {
+            failCount.incrementAndGet()
+            BridgeHandlerOutcome(BridgeResponse(request_id = "fail-1", ok = false, message = "err"))
+        }
+        val rFail2 = cache.getOrExecute("fail-1") {
+            failCount.incrementAndGet()
+            BridgeHandlerOutcome(BridgeResponse(request_id = "fail-1", ok = true, message = "ok"))
+        }
+        assertEquals(2, failCount.get())
+        assertEquals("err", rFail1.response.message)
+        assertEquals("ok", rFail2.response.message)
+
+        // Distinct request_ids execute concurrently without blocking each other.
+        val barrier = CyclicBarrier(2)
+        val fA = pool.submit<String> {
+            cache.getOrExecute("id-a") {
+                barrier.await(2, TimeUnit.SECONDS)
+                BridgeHandlerOutcome(BridgeResponse(request_id = "id-a", ok = true, message = "A"))
+            }.response.message
+        }
+        val fB = pool.submit<String> {
+            cache.getOrExecute("id-b") {
+                barrier.await(2, TimeUnit.SECONDS)
+                BridgeHandlerOutcome(BridgeResponse(request_id = "id-b", ok = true, message = "B"))
+            }.response.message
+        }
+        assertEquals("A", fA.get(3, TimeUnit.SECONDS))
+        assertEquals("B", fB.get(3, TimeUnit.SECONDS))
+        pool.shutdownNow()
     }
 }

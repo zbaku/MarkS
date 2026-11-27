@@ -8,6 +8,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 
 @Serializable
 data class BridgeRequest(
@@ -84,7 +86,7 @@ object AndroidBridgeProtocol {
         if (req.protocol_version != VERSION) {
             throw BridgeProtocolException("ERR_VERSION", "JSON protocol_version mismatch: ${req.protocol_version}")
         }
-        if (req.payload_type.startsWith("text/") && binLen > MAX_TEXT_BYTES) {
+        if (req.payload_type.trim().startsWith("text/", ignoreCase = true) && binLen > MAX_TEXT_BYTES) {
             throw BridgeProtocolException("ERR_PAYLOAD_TOO_LARGE", "Text payload exceeds 4 MiB cap: $binLen")
         }
         val bin = if (binLen > 0) readExact(inp, binLen) else ByteArray(0)
@@ -130,6 +132,7 @@ class BridgeIdempotencyCache(
     private data class Entry(val savedAtMs: Long, val outcome: BridgeHandlerOutcome)
 
     private val entries = LinkedHashMap<String, Entry>(64, 0.75f, true)
+    private val inFlight = HashMap<String, CompletableFuture<BridgeHandlerOutcome>>()
 
     @Synchronized
     fun get(requestId: String): BridgeHandlerOutcome? {
@@ -142,6 +145,52 @@ class BridgeIdempotencyCache(
     @Synchronized
     fun put(requestId: String, outcome: BridgeHandlerOutcome) {
         if (requestId.isBlank()) return
+        putLocked(requestId, outcome)
+    }
+
+    fun getOrExecute(requestId: String, compute: () -> BridgeHandlerOutcome): BridgeHandlerOutcome {
+        if (requestId.isBlank()) return compute()
+        var future: CompletableFuture<BridgeHandlerOutcome>? = null
+        var isOwner = false
+        synchronized(this) {
+            pruneExpired(clockMs())
+            entries[requestId]?.outcome?.let { return it }
+            val existing = inFlight[requestId]
+            if (existing != null) {
+                future = existing
+            } else {
+                future = CompletableFuture()
+                inFlight[requestId] = future!!
+                isOwner = true
+            }
+        }
+        if (!isOwner) {
+            return try {
+                future!!.get()
+            } catch (e: ExecutionException) {
+                throw (e.cause ?: e)
+            }
+        }
+        return try {
+            val outcome = compute()
+            synchronized(this) {
+                inFlight.remove(requestId)
+                if (outcome.response.ok) {
+                    putLocked(requestId, outcome)
+                }
+            }
+            future!!.complete(outcome)
+            outcome
+        } catch (t: Throwable) {
+            synchronized(this) {
+                inFlight.remove(requestId)
+            }
+            future!!.completeExceptionally(t)
+            throw t
+        }
+    }
+
+    private fun putLocked(requestId: String, outcome: BridgeHandlerOutcome) {
         val now = clockMs()
         pruneExpired(now)
         entries[requestId] = Entry(now, outcome)
@@ -154,7 +203,9 @@ class BridgeIdempotencyCache(
     private fun pruneExpired(nowMs: Long) {
         val it = entries.entries.iterator()
         while (it.hasNext()) {
-            if (nowMs - it.next().value.savedAtMs > ttlMs) it.remove() else break
+            if (nowMs - it.next().value.savedAtMs > ttlMs) {
+                it.remove()
+            }
         }
     }
 }

@@ -9,7 +9,7 @@
 #include <sys/types.h>
 
 #define ROOTD_MAX_SESSIONS   16
-#define PTY_RING_BUF_SIZE    (2u * 1024u * 1024u)
+#define PTY_RING_BUF_SIZE    (8u * 1024u * 1024u)
 #define ROOTD_AUDIT_MAX_SIZE (512u * 1024u)
 
 typedef struct {
@@ -66,6 +66,7 @@ int rootd_init_namespace(void);
 void rootd_stop_namespace_holder(void);
 
 // Session registry & lifecycle (rootd_session.c)
+void rootd_generate_uuid_ex(char *out, size_t cap, bool allow_os_random);
 void rootd_sessions_init(void);
 void rootd_sessions_adopt_existing(void);
 void rootd_sessions_refresh_all(void);
@@ -84,6 +85,8 @@ void rootd_pty_worker_main(int id, const char *uuid, uint16_t cols, uint16_t row
                            const char *title, int ready_pipe_w);
 
 // Host root exec worker & security (rootd_hostexec.c)
+bool rootd_is_destructive_command(uint32_t argc, char **argv);
+bool rootd_is_safe_shared_cwd(const char *cwd);
 void rootd_handle_host_exec_worker(int sock_fd, pid_t peer_pid);
 void rootd_audit_write(const char *event, pid_t peer_pid, const char *detail);
 

@@ -182,4 +182,42 @@ class GhosttyProtocolTest {
         )
         assertEquals(1664L, usage.totalResidentBytes)
     }
+
+    @Test
+    fun packSnapshotWithRetry_growsAcrossMultipleIterationsAndFailsSafelyOnExhaustion() {
+        var curCap = 65536
+        var calls = 0
+        val responses = intArrayOf(-100000, -260000, 240000)
+        val rcOk = GhosttySession.packSnapshotWithRetry(
+            initialCapacity = curCap,
+            forceFull = false,
+            pack = { _ -> responses[calls++] },
+            resizeBuffer = { newCap -> curCap = newCap },
+        )
+        assertEquals(240000, rcOk)
+        assertEquals(3, calls)
+        assertEquals(262144, curCap)
+
+        var exhaustCap = 32768
+        var exhaustCalls = 0
+        val rcFail = GhosttySession.packSnapshotWithRetry(
+            initialCapacity = exhaustCap,
+            forceFull = false,
+            pack = { _ -> exhaustCalls++; -exhaustCap * 2 },
+            resizeBuffer = { newCap -> exhaustCap = newCap },
+        )
+        assertTrue(rcFail < -1)
+        assertEquals(GhosttySession.MAX_SNAPSHOT_PACK_RETRIES + 1, exhaustCalls)
+    }
+
+    @Test
+    fun clampGridDim_preventsZeroNegativeAndUint16Wraparound() {
+        assertEquals(80, GhosttySession.clampGridDim(0, 80))
+        assertEquals(24, GhosttySession.clampGridDim(-5, 24))
+        assertEquals(80, GhosttySession.clampGridDim(80, 80))
+        assertEquals(65535, GhosttySession.clampGridDim(65535, 80))
+        assertEquals(65535, GhosttySession.clampGridDim(65536, 80))
+        assertEquals(65535, GhosttySession.clampGridDim(65537, 24))
+        assertEquals(65535, GhosttySession.clampGridDim(Int.MAX_VALUE, 80))
+    }
 }

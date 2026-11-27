@@ -17,6 +17,7 @@ object BoxDrawingRenderer {
     const val ARM_HEAVY = 2
     const val ARM_DOUBLE = 3
     private val arcPath = Path()
+    private val arcRect = RectF()
 
     /**
      * Packed arm weights for U+2500..U+257F:
@@ -179,25 +180,29 @@ object BoxDrawingRenderer {
                 0x256D -> {
                     arcPath.moveTo(x + w, cy)
                     arcPath.lineTo(cx + r, cy)
-                    arcPath.arcTo(RectF(cx, cy, cx + 2 * r, cy + 2 * r), 270f, -90f, false)
+                    arcRect.set(cx, cy, cx + 2 * r, cy + 2 * r)
+                    arcPath.arcTo(arcRect, 270f, -90f, false)
                     arcPath.lineTo(cx, y + h)
                 }
                 0x256E -> {
                     arcPath.moveTo(x, cy)
                     arcPath.lineTo(cx - r, cy)
-                    arcPath.arcTo(RectF(cx - 2 * r, cy, cx, cy + 2 * r), 270f, 90f, false)
+                    arcRect.set(cx - 2 * r, cy, cx, cy + 2 * r)
+                    arcPath.arcTo(arcRect, 270f, 90f, false)
                     arcPath.lineTo(cx, y + h)
                 }
                 0x256F -> {
                     arcPath.moveTo(x, cy)
                     arcPath.lineTo(cx - r, cy)
-                    arcPath.arcTo(RectF(cx - 2 * r, cy - 2 * r, cx, cy), 90f, -90f, false)
+                    arcRect.set(cx - 2 * r, cy - 2 * r, cx, cy)
+                    arcPath.arcTo(arcRect, 90f, -90f, false)
                     arcPath.lineTo(cx, y)
                 }
                 0x2570 -> {
                     arcPath.moveTo(x + w, cy)
                     arcPath.lineTo(cx + r, cy)
-                    arcPath.arcTo(RectF(cx, cy - 2 * r, cx + 2 * r, cy), 90f, 90f, false)
+                    arcRect.set(cx, cy - 2 * r, cx + 2 * r, cy)
+                    arcPath.arcTo(arcRect, 90f, 90f, false)
                     arcPath.lineTo(cx, y)
                 }
             }

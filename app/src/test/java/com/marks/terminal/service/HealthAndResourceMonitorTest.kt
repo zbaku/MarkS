@@ -68,4 +68,43 @@ class HealthAndResourceMonitorTest {
         assertTrue(formatted.contains("http://***@127.0.0.1:8080"))
         assertTrue(formatted.contains("[REDACTED_PRIVATE_KEY]"))
     }
+
+    @Test
+    fun foregroundServiceSessionCountPreservesZeroAndRebindWithoutForcingOne() {
+        var count = 0
+        count = TerminalForegroundService.resolveNextSessionCount(
+            action = TerminalForegroundService.ACTION_REBIND_BRIDGE,
+            hasCountExtra = false,
+            countExtra = 0,
+            currentCount = count,
+        )
+        assertEquals(0, count)
+        assertFalse(ResourceMonitor.shouldHoldPowerLocks(count))
+
+        count = TerminalForegroundService.resolveNextSessionCount(
+            action = "com.marks.terminal.ACTION_UPDATE",
+            hasCountExtra = true,
+            countExtra = 2,
+            currentCount = count,
+        )
+        assertEquals(2, count)
+        assertTrue(ResourceMonitor.shouldHoldPowerLocks(count))
+
+        count = TerminalForegroundService.resolveNextSessionCount(
+            action = TerminalForegroundService.ACTION_REBIND_BRIDGE,
+            hasCountExtra = false,
+            countExtra = 0,
+            currentCount = count,
+        )
+        assertEquals(2, count)
+
+        count = TerminalForegroundService.resolveNextSessionCount(
+            action = "com.marks.terminal.ACTION_UPDATE",
+            hasCountExtra = true,
+            countExtra = 0,
+            currentCount = count,
+        )
+        assertEquals(0, count)
+        assertFalse(ResourceMonitor.shouldHoldPowerLocks(count))
+    }
 }

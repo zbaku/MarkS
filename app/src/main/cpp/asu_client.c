@@ -64,6 +64,10 @@ static int connect_host_exec(const char *sock_path) {
 
 static int send_exec_v2(int sock_fd, bool use_pty, uint16_t cols, uint16_t rows,
                         const char *cwd, int argc, char **argv) {
+    if (argc <= 0 || (uint32_t)argc > MARKS_HOSTEXEC_MAX_ARGC) {
+        errno = E2BIG;
+        return -1;
+    }
     size_t cwd_len = cwd ? strlen(cwd) : 0;
     if (cwd_len > 65535u) cwd_len = 0;
     size_t total = (use_pty ? 4u : 0u) + 2u + cwd_len + 4u;
@@ -182,7 +186,11 @@ int main(int argc, char **argv) {
     char cwd_buf[PATH_MAX];
     const char *cwd = getcwd(cwd_buf, sizeof(cwd_buf));
     if (send_exec_v2(sock_fd, use_pty, cols, rows, cwd ? cwd : "", exec_argc, exec_argv) < 0) {
-        fprintf(stderr, "asu: send request failed: %s\n", strerror(errno));
+        if (exec_argc <= 0 || (uint32_t)exec_argc > MARKS_HOSTEXEC_MAX_ARGC) {
+            fprintf(stderr, "asu: too many arguments (%d > %u)\n", exec_argc, MARKS_HOSTEXEC_MAX_ARGC);
+        } else {
+            fprintf(stderr, "asu: send request failed: %s\n", strerror(errno));
+        }
         close(sock_fd);
         return 127;
     }

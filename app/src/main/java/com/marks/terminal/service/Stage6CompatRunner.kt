@@ -11,9 +11,18 @@ import java.io.File
  */
 object Stage6CompatRunner {
     suspend fun run(context: Context, appState: TerminalAppState, action: String): Boolean {
-        if (!BuildConfig.DEBUG || action != "stage6_compat") return false
-        runCompatProbe(context, appState)
-        return true
+        if (!BuildConfig.DEBUG) return false
+        return when (action) {
+            "stage6_compat" -> {
+                runCompatProbe(context, appState)
+                true
+            }
+            "apt_probe" -> {
+                runAptProbe(context, appState)
+                true
+            }
+            else -> false
+        }
     }
 
     private fun runCompatProbe(context: Context, appState: TerminalAppState) {
@@ -57,5 +66,31 @@ object Stage6CompatRunner {
         )
     }
 
+    private fun runAptProbe(context: Context, appState: TerminalAppState) {
+        val log = aptProbeLogFile().apply { parentFile?.mkdirs(); writeText("=== APT_PROBE_START ===\n") }
+        val sockPath = appState.socketPathValue()
+        RootDaemonManager.ensureDaemonRunning(context)
+        val probeCmd = listOf(
+            "echo '=== RESOLV ==='",
+            "cat /etc/resolv.conf 2>&1 || true",
+            "echo '=== APT_CONF ==='",
+            "cat /etc/apt/apt.conf.d/99marks-android 2>&1 || true",
+            "echo '=== APT_UPDATE ==='",
+            "DEBIAN_FRONTEND=noninteractive apt-get update 2>&1; rc_upd=\$?; echo \"APT_UPDATE_RC=\$rc_upd\"",
+            "echo '=== NPM_CHECK ==='",
+            "apt-cache policy npm 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -s npm 2>&1; rc_npm=\$?; echo \"NPM_SIM_RC=\$rc_npm\"",
+        ).joinToString("; ")
+        val out = runCatching { RootDaemonManager.execCommand(sockPath, probeCmd, timeoutMs = 90_000) }
+            .getOrElse { t -> "EXEC_ERROR=${t.javaClass.simpleName}: ${t.message}\n" }
+        val pass = out.contains("APT_UPDATE_RC=0") && out.contains("NPM_SIM_RC=0")
+        log.appendText(
+            buildString {
+                appendLine(out)
+                appendLine("APT_PROBE=${if (pass) "PASS" else "FAIL"}")
+            },
+        )
+    }
+
     private fun logFile(): File = File(Environment.getExternalStorageDirectory(), "Claude/03-代码项目/MarkS/.tmp_stage6_compat.log")
+    private fun aptProbeLogFile(): File = File(Environment.getExternalStorageDirectory(), "Claude/03-代码项目/MarkS/.tmp_apt_probe.log")
 }

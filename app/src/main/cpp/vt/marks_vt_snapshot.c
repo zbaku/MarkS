@@ -58,12 +58,6 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeUpdateAndPackSnapshot(
     ghostty_render_state_get(s->render_state, GHOSTTY_RENDER_STATE_DATA_COLS, &cols);
     ghostty_render_state_get(s->render_state, GHOSTTY_RENDER_STATE_DATA_ROWS, &rows);
     ghostty_render_state_get(s->render_state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty);
-    if (dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE && !force_full) return 0;
-
-    size_t grid_bytes = (size_t)rows * (4u + (size_t)cols * 20u);
-    size_t header_bytes = SNAPSHOT_HEADER_INTS * 4u;
-    size_t utf8_start = header_bytes + grid_bytes;
-    if ((size_t)cap < utf8_start + 4096u) return -(jint)(utf8_start + 65536u);
 
     GhosttyRenderStateColors colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
     ghostty_render_state_get(s->render_state, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors);
@@ -83,33 +77,106 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeUpdateAndPackSnapshot(
     if (mouse_tracking) cursor_flags |= (1u << 13);
     if (has_selection) cursor_flags |= (1u << 14);
 
+    int32_t new_cx = cursor.viewport_has_value ? (int32_t)cursor.viewport_x : -1;
+    int32_t new_cy = cursor.viewport_has_value ? (int32_t)cursor.viewport_y : -1;
+    int32_t new_cflags = (int32_t)cursor_flags;
+    int32_t new_ccolor = colors.cursor_has_value ? (int32_t)rgb_to_argb(colors.cursor) : 0;
+    int32_t new_sb_total = (int32_t)(sb.total > INT32_MAX ? INT32_MAX : sb.total);
+    int32_t new_sb_offset = (int32_t)(sb.offset > INT32_MAX ? INT32_MAX : sb.offset);
+    int32_t new_sb_len = (int32_t)(sb.len > INT32_MAX ? INT32_MAX : sb.len);
+
+    size_t grid_bytes = (size_t)rows * (4u + (size_t)cols * 20u);
+    size_t header_bytes = SNAPSHOT_HEADER_INTS * 4u;
+    size_t utf8_start = header_bytes + grid_bytes;
     int32_t *hdr = (int32_t *)out;
+
+    bool dims_match = s->has_packed_snapshot &&
+        hdr[0] == (int32_t)cols &&
+        hdr[1] == (int32_t)rows &&
+        hdr[12] >= (int32_t)header_bytes &&
+        hdr[13] >= 0 &&
+        (size_t)hdr[12] + (size_t)hdr[13] <= (size_t)cap;
+    bool sel_changed = !s->has_packed_snapshot ||
+        ((hdr[7] & (1 << 14)) != (new_cflags & (1 << 14)));
+
+    if (dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE && !force_full) {
+        bool header_changed = !dims_match || sel_changed ||
+            hdr[3] != (int32_t)default_bg ||
+            hdr[4] != (int32_t)default_fg ||
+            hdr[5] != new_cx ||
+            hdr[6] != new_cy ||
+            hdr[7] != new_cflags ||
+            hdr[8] != new_ccolor ||
+            hdr[9] != new_sb_total ||
+            hdr[10] != new_sb_offset ||
+            hdr[11] != new_sb_len;
+        if (!header_changed) return 0;
+        if (dims_match && !sel_changed) {
+            hdr[2] = (int32_t)GHOSTTY_RENDER_STATE_DIRTY_PARTIAL;
+            hdr[3] = (int32_t)default_bg;
+            hdr[4] = (int32_t)default_fg;
+            hdr[5] = new_cx;
+            hdr[6] = new_cy;
+            hdr[7] = new_cflags;
+            hdr[8] = new_ccolor;
+            hdr[9] = new_sb_total;
+            hdr[10] = new_sb_offset;
+            hdr[11] = new_sb_len;
+            return (jint)(hdr[12] + hdr[13]);
+        }
+    }
+
+    if ((size_t)cap < utf8_start + 4096u) return -(jint)(utf8_start + 65536u);
+
+    size_t utf8_cap = (size_t)cap - utf8_start;
+    bool partial_pack = !force_full &&
+        dirty == GHOSTTY_RENDER_STATE_DIRTY_PARTIAL &&
+        dims_match &&
+        !sel_changed &&
+        hdr[3] == (int32_t)default_bg &&
+        hdr[4] == (int32_t)default_fg &&
+        hdr[12] == (int32_t)utf8_start &&
+        (size_t)hdr[13] <= (utf8_cap / 2u);
+    size_t utf8_pos = partial_pack ? (size_t)hdr[13] : 0;
+
     hdr[0] = (int32_t)cols;
     hdr[1] = (int32_t)rows;
     hdr[2] = (int32_t)(force_full && dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE ? GHOSTTY_RENDER_STATE_DIRTY_FULL : dirty);
     hdr[3] = (int32_t)default_bg;
     hdr[4] = (int32_t)default_fg;
-    hdr[5] = cursor.viewport_has_value ? (int32_t)cursor.viewport_x : -1;
-    hdr[6] = cursor.viewport_has_value ? (int32_t)cursor.viewport_y : -1;
-    hdr[7] = (int32_t)cursor_flags;
-    hdr[8] = colors.cursor_has_value ? (int32_t)rgb_to_argb(colors.cursor) : 0;
-    hdr[9] = (int32_t)(sb.total > INT32_MAX ? INT32_MAX : sb.total);
-    hdr[10] = (int32_t)(sb.offset > INT32_MAX ? INT32_MAX : sb.offset);
-    hdr[11] = (int32_t)(sb.len > INT32_MAX ? INT32_MAX : sb.len);
+    hdr[5] = new_cx;
+    hdr[6] = new_cy;
+    hdr[7] = new_cflags;
+    hdr[8] = new_ccolor;
+    hdr[9] = new_sb_total;
+    hdr[10] = new_sb_offset;
+    hdr[11] = new_sb_len;
     hdr[12] = (int32_t)utf8_start;
     hdr[14] = 0;
     hdr[15] = 0;
 
-    size_t utf8_pos = 0;
-    size_t utf8_cap = (size_t)cap - utf8_start;
-
     ghostty_render_state_get(s->render_state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &s->row_iter);
     uint16_t y = 0;
     while (y < rows && ghostty_render_state_row_iterator_next(s->row_iter)) {
-        bool row_dirty = false;
+        bool row_dirty = false, row_wrap = false, row_wrap_cont = false;
         ghostty_render_state_row_get(s->row_iter, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &row_dirty);
+        if (partial_pack && !row_dirty) {
+            uint8_t *row_ptr = out + header_bytes + (size_t)y * (4u + (size_t)cols * 20u);
+            int32_t old_meta = 0;
+            memcpy(&old_meta, row_ptr, 4);
+            old_meta &= ~1;
+            memcpy(row_ptr, &old_meta, 4);
+            y++;
+            continue;
+        }
+        GhosttyRow raw_row = 0;
+        if (ghostty_render_state_row_get(s->row_iter, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &raw_row) == GHOSTTY_SUCCESS) {
+            ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP, &row_wrap);
+            ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &row_wrap_cont);
+        }
         uint8_t *row_ptr = out + header_bytes + (size_t)y * (4u + (size_t)cols * 20u);
-        int32_t row_meta = (row_dirty ? 1 : 0) | (((int32_t)y) << 1);
+        int32_t row_meta = (row_dirty ? 1 : 0) | (((int32_t)(y & 0x7FFF)) << 1)
+            | (row_wrap ? (1 << 16) : 0) | (row_wrap_cont ? (1 << 17) : 0);
         memcpy(row_ptr, &row_meta, 4);
         int32_t *cell_out = (int32_t *)(row_ptr + 4);
 
@@ -132,7 +199,10 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeUpdateAndPackSnapshot(
                 if (ghostty_render_state_row_cells_get(s->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8, &u8buf) == GHOSTTY_SUCCESS &&
                     u8buf.len > 0 && u8buf.len <= 0xFFFFu) {
                     size_t need = 2u + u8buf.len;
-                    if (utf8_pos + need > utf8_cap) return -(jint)(utf8_start + utf8_pos + need + 65536u);
+                    if (utf8_pos + need > utf8_cap) {
+                        s->has_packed_snapshot = false;
+                        return -(jint)(utf8_start + utf8_pos + need + 65536u);
+                    }
                     uint16_t blen = (uint16_t)u8buf.len;
                     memcpy(out + utf8_start + utf8_pos, &blen, 2);
                     memcpy(out + utf8_start + utf8_pos + 2, u8tmp, blen);
@@ -181,6 +251,7 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeUpdateAndPackSnapshot(
     }
 
     hdr[13] = (int32_t)utf8_pos;
+    s->has_packed_snapshot = true;
     if (dirty != GHOSTTY_RENDER_STATE_DIRTY_FALSE) ghostty_render_state_clean(s->render_state);
     return (jint)(utf8_start + utf8_pos);
 }
@@ -229,9 +300,20 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeRestoreSnapshot(JNIEnv *env, jcla
 
     pthread_mutex_lock(&s->lock);
     if (s->search) { ghostty_search_free(s->search); s->search = NULL; }
+    free(s->search_needle);
+    s->search_needle = NULL;
+    s->search_case_sensitive = false;
     ghostty_selection_gesture_reset(s->sel_gesture, s->terminal);
     ghostty_terminal_free(s->terminal);
     s->terminal = restored;
+    uint16_t rcols = 0, rrows = 0;
+    if (ghostty_terminal_get(restored, GHOSTTY_TERMINAL_DATA_COLS, &rcols) == GHOSTTY_SUCCESS && rcols > 0) {
+        s->cols = rcols;
+    }
+    if (ghostty_terminal_get(restored, GHOSTTY_TERMINAL_DATA_ROWS, &rrows) == GHOSTTY_SUCCESS && rrows > 0) {
+        s->rows = rrows;
+    }
+    s->has_packed_snapshot = false;
     vt_configure_terminal(s);
     pthread_mutex_unlock(&s->lock);
     vt_notify_frame_dirty(s);

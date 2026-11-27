@@ -1,6 +1,7 @@
 package com.marks.terminal.state
 
 import android.content.Context
+import android.util.Log
 import com.marks.terminal.vt.AttachHeader
 import com.marks.terminal.vt.GhosttyNative
 import com.marks.terminal.vt.GhosttySession
@@ -11,6 +12,11 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.CRC32
 
 enum class RestoreStrategy { SNAPSHOT_PLUS_DELTA, CLEAN_RING_REPLAY }
@@ -73,8 +79,12 @@ class TerminalScrollbackManager(
     private val ringSizeBytes: Long = DEFAULT_RING_BYTES,
     private val softMemoryBudgetBytes: Long = DEFAULT_SOFT_BUDGET_BYTES,
     private val hardMemoryCapBytes: Long = DEFAULT_HARD_CAP_BYTES,
+    private val onSnapshotDiscarded: (uuid: String, reason: String) -> Unit = { _, _ -> },
 ) {
     constructor(context: Context) : this(File(context.filesDir, "vt_snapshots"))
+
+    private val ioLock = Any()
+    private val tmpSeq = AtomicLong(0L)
 
     fun evaluateViewport(
         prev: ScrollViewportState,
@@ -189,15 +199,15 @@ class TerminalScrollbackManager(
         byteSeq: Long,
         payload: ByteArray,
         nowMs: Long = System.currentTimeMillis(),
-    ): Boolean {
+    ): Boolean = synchronized(ioLock) {
         if (uuid.isBlank() || cols <= 0 || rows <= 0 || payload.isEmpty() || payload.size > MAX_SNAPSHOT_BYTES) {
-            return false
+            return@synchronized false
         }
         snapshotDir.mkdirs()
         val safeName = sanitizeUuid(uuid)
-        val tmpFile = File(snapshotDir, "$safeName.snap.tmp")
+        val tmpFile = File(snapshotDir, "$safeName.${System.nanoTime()}.${tmpSeq.incrementAndGet()}.snap.tmp")
         val targetFile = File(snapshotDir, "$safeName.snap")
-        val crc = CRC32().apply { update(payload) }.value
+        val crc = computeSnapshotCrc(SNAPSHOT_MAGIC, SNAPSHOT_VERSION, cols, rows, byteSeq, nowMs, payload)
         val body = ByteArrayOutputStream(HEADER_SIZE_BYTES + payload.size).use { bos ->
             DataOutputStream(bos).use { dos ->
                 dos.writeInt(SNAPSHOT_MAGIC)
@@ -212,16 +222,16 @@ class TerminalScrollbackManager(
             }
             bos.toByteArray()
         }
-        return runCatching {
+        runCatching {
             FileOutputStream(tmpFile).use { fos ->
                 fos.write(body)
                 fos.fd.sync()
             }
-            if (targetFile.exists()) targetFile.delete()
             if (!tmpFile.renameTo(targetFile)) {
                 tmpFile.delete()
-                return false
+                return@runCatching false
             }
+            fsyncDirectory(snapshotDir)
             true
         }.getOrElse {
             tmpFile.delete()
@@ -229,44 +239,106 @@ class TerminalScrollbackManager(
         }
     }
 
-    fun loadSnapshot(uuid: String): SavedVtSnapshot? {
-        if (uuid.isBlank()) return null
+    fun loadSnapshot(uuid: String): SavedVtSnapshot? = synchronized(ioLock) {
+        if (uuid.isBlank()) return@synchronized null
         val file = File(snapshotDir, "${sanitizeUuid(uuid)}.snap")
-        if (!file.isFile || file.length() < HEADER_SIZE_BYTES || file.length() > MAX_SNAPSHOT_BYTES + HEADER_SIZE_BYTES) {
-            return null
+        if (!file.isFile) return@synchronized null
+        if (file.length() < HEADER_SIZE_BYTES || file.length() > MAX_SNAPSHOT_BYTES + HEADER_SIZE_BYTES) {
+            return@synchronized discardSnapshotFile(file, uuid, "invalid_header")
         }
-        return runCatching {
+        try {
             val raw = file.readBytes()
             DataInputStream(ByteArrayInputStream(raw)).use { dis ->
-                if (dis.readInt() != SNAPSHOT_MAGIC || dis.readInt() != SNAPSHOT_VERSION) return null
+                val magic = dis.readInt()
+                if (magic != SNAPSHOT_MAGIC) {
+                    return@synchronized discardSnapshotFile(file, uuid, "invalid_magic")
+                }
+                val version = dis.readInt()
+                if (version != SNAPSHOT_VERSION) {
+                    return@synchronized discardSnapshotFile(file, uuid, "version_mismatch:$version->$SNAPSHOT_VERSION")
+                }
                 val cols = dis.readInt()
                 val rows = dis.readInt()
                 val byteSeq = dis.readLong()
                 val savedAtMs = dis.readLong()
                 val expectedCrc = dis.readLong()
                 val payloadLen = dis.readInt()
-                if (cols <= 0 || rows <= 0 || payloadLen <= 0 || payloadLen != raw.size - HEADER_SIZE_BYTES) return null
+                if (cols <= 0 || rows <= 0 || payloadLen <= 0 || payloadLen != raw.size - HEADER_SIZE_BYTES) {
+                    return@synchronized discardSnapshotFile(file, uuid, "invalid_header")
+                }
                 val payload = ByteArray(payloadLen)
                 dis.readFully(payload)
-                val actualCrc = CRC32().apply { update(payload) }.value
-                if (actualCrc != expectedCrc) return null
+                val actualCrc = computeSnapshotCrc(magic, version, cols, rows, byteSeq, savedAtMs, payload)
+                if (actualCrc != expectedCrc) {
+                    return@synchronized discardSnapshotFile(file, uuid, "crc_mismatch")
+                }
                 SavedVtSnapshot(uuid = uuid, cols = cols, rows = rows, byteSeq = byteSeq, savedAtMs = savedAtMs, payload = payload)
             }
-        }.getOrNull()
+        } catch (t: Throwable) {
+            discardSnapshotFile(file, uuid, "corrupt:${t.javaClass.simpleName}")
+        }
+    }
+
+    private fun computeSnapshotCrc(
+        magic: Int,
+        version: Int,
+        cols: Int,
+        rows: Int,
+        byteSeq: Long,
+        savedAtMs: Long,
+        payload: ByteArray,
+    ): Long {
+        val headerFields = ByteBuffer.allocate(36).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(magic)
+            putInt(version)
+            putInt(cols)
+            putInt(rows)
+            putLong(byteSeq)
+            putLong(savedAtMs)
+            putInt(payload.size)
+        }.array()
+        return CRC32().apply {
+            update(headerFields)
+            update(payload)
+        }.value
+    }
+
+    private fun fsyncDirectory(dir: File) {
+        runCatching {
+            FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { ch ->
+                ch.force(true)
+            }
+        }
+    }
+
+    private fun discardSnapshotFile(file: File, uuid: String, reason: String): SavedVtSnapshot? {
+        runCatching { Log.w(TAG, "Discarding VT snapshot for $uuid: $reason") }
+        file.delete()
+        onSnapshotDiscarded(uuid, reason)
+        return null
     }
 
     fun deleteSnapshot(uuid: String) {
         if (uuid.isBlank()) return
         val safeName = sanitizeUuid(uuid)
-        File(snapshotDir, "$safeName.snap").delete()
-        File(snapshotDir, "$safeName.snap.tmp").delete()
+        synchronized(ioLock) {
+            File(snapshotDir, "$safeName.snap").delete()
+            File(snapshotDir, "$safeName.snap.tmp").delete()
+            snapshotDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("$safeName.") && f.name.endsWith(".snap.tmp")) {
+                    f.delete()
+                }
+            }
+        }
     }
 
     fun pruneSnapshots(activeUuids: Set<String>) {
         val allowed = activeUuids.mapTo(HashSet()) { "${sanitizeUuid(it)}.snap" }
-        snapshotDir.listFiles()?.forEach { f ->
-            if (f.name.endsWith(".snap.tmp") || (f.name.endsWith(".snap") && f.name !in allowed)) {
-                f.delete()
+        synchronized(ioLock) {
+            snapshotDir.listFiles()?.forEach { f ->
+                if (f.name.endsWith(".snap.tmp") || (f.name.endsWith(".snap") && f.name !in allowed)) {
+                    f.delete()
+                }
             }
         }
     }
@@ -280,12 +352,13 @@ class TerminalScrollbackManager(
     private fun sanitizeUuid(uuid: String): String = uuid.replace(Regex("[^a-zA-Z0-9_-]"), "_")
 
     companion object {
-        const val DEFAULT_RING_BYTES = 2L * 1024L * 1024L
+        private const val TAG = "TerminalScrollback"
+        const val DEFAULT_RING_BYTES = 8L * 1024L * 1024L
         const val DEFAULT_SOFT_BUDGET_BYTES = 16L * 1024L * 1024L
         const val DEFAULT_HARD_CAP_BYTES = 32L * 1024L * 1024L
         private const val MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
         private const val SNAPSHOT_MAGIC = 0x4D535631
-        private const val SNAPSHOT_VERSION = 1
+        private const val SNAPSHOT_VERSION = 3
         private const val HEADER_SIZE_BYTES = 44
         private const val MAX_UNREAD_BADGE = 99_999
     }

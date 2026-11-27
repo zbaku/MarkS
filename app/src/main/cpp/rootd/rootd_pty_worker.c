@@ -32,6 +32,8 @@ typedef struct {
     int client_fd;
     uint16_t cols;
     uint16_t rows;
+    uint16_t wpx;
+    uint16_t hpx;
     bool alive;
     int exit_code;
     int exit_sig;
@@ -39,6 +41,7 @@ typedef struct {
     size_t ring_start;
     size_t ring_len;
     uint64_t byte_seq;
+    uint64_t client_sent_seq;
     bool m_alt, m_1000, m_1002, m_1003, m_1006, m_bpaste;
 } pty_worker_t;
 
@@ -48,24 +51,42 @@ static volatile sig_atomic_t g_w_stop = 0;
 static void on_w_sigchld(int sig) { (void)sig; g_w_sigchld = 1; }
 static void on_w_stop(int sig) { (void)sig; g_w_stop = 1; }
 
+static void apply_dec_mode(pty_worker_t *w, unsigned mode, bool on) {
+    if (mode == 1049 || mode == 1047 || mode == 47) w->m_alt = on;
+    else if (mode == 1000) w->m_1000 = on;
+    else if (mode == 1002) w->m_1002 = on;
+    else if (mode == 1003) w->m_1003 = on;
+    else if (mode == 1006) w->m_1006 = on;
+    else if (mode == 2004) w->m_bpaste = on;
+}
+
 static void track_modes(pty_worker_t *w, const uint8_t *data, size_t len) {
     for (size_t i = 0; i + 1 < len; i++) {
         if (data[i] == 0x1b && data[i + 1] == 'c') {
             w->m_alt = w->m_1000 = w->m_1002 = w->m_1003 = w->m_1006 = w->m_bpaste = false;
+            i += 1;
             continue;
         }
-        if (i + 5 >= len || data[i] != 0x1b || data[i + 1] != '[' || data[i + 2] != '?') continue;
+        if (i + 4 >= len || data[i] != 0x1b || data[i + 1] != '[' || data[i + 2] != '?') continue;
         size_t j = i + 3;
-        unsigned mode = 0;
-        while (j < len && data[j] >= '0' && data[j] <= '9') mode = mode * 10u + (unsigned)(data[j++] - '0');
-        if (j >= len || (data[j] != 'h' && data[j] != 'l')) continue;
+        unsigned modes[16];
+        size_t count = 0;
+        bool valid = true;
+        while (j < len) {
+            if (data[j] < '0' || data[j] > '9') { valid = false; break; }
+            unsigned mode = 0;
+            while (j < len && data[j] >= '0' && data[j] <= '9') {
+                if (mode <= 100000u) mode = mode * 10u + (unsigned)(data[j] - '0');
+                j++;
+            }
+            if (count < 16) modes[count++] = mode;
+            if (j < len && data[j] == ';') { j++; continue; }
+            break;
+        }
+        if (!valid || count == 0 || j >= len || (data[j] != 'h' && data[j] != 'l')) continue;
         bool on = (data[j] == 'h');
-        if (mode == 1049 || mode == 1047 || mode == 47) w->m_alt = on;
-        else if (mode == 1000) w->m_1000 = on;
-        else if (mode == 1002) w->m_1002 = on;
-        else if (mode == 1003) w->m_1003 = on;
-        else if (mode == 1006) w->m_1006 = on;
-        else if (mode == 2004) w->m_bpaste = on;
+        for (size_t k = 0; k < count; k++) apply_dec_mode(w, modes[k], on);
+        i = j;
     }
 }
 
@@ -93,29 +114,58 @@ static void ring_append(pty_worker_t *w, const uint8_t *data, size_t len) {
     }
 }
 
-static int send_ring_tail(int fd, const pty_worker_t *w, size_t tail_bytes, bool send_modes) {
-    if (send_modes) {
-        char m[128];
-        int n = 0;
-        if (w->m_alt)    n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1049h");
-        if (w->m_1000)   n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1000h");
-        if (w->m_1002)   n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1002h");
-        if (w->m_1003)   n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1003h");
-        if (w->m_1006)   n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1006h");
-        if (w->m_bpaste) n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?2004h");
-        if (n > 0 && marks_write_all(fd, m, (size_t)n) < 0) return -1;
-    }
-    if (!w->ring || tail_bytes == 0 || w->ring_len == 0) return 0;
-    if (tail_bytes > w->ring_len) tail_bytes = w->ring_len;
-    size_t skip = w->ring_len - tail_bytes;
-    size_t pos = (w->ring_start + skip) % PTY_RING_BUF_SIZE;
-    size_t first = PTY_RING_BUF_SIZE - pos;
-    if (first > tail_bytes) first = tail_bytes;
-    if (marks_write_all(fd, w->ring + pos, first) < 0) return -1;
-    if (tail_bytes > first) {
-        if (marks_write_all(fd, w->ring, tail_bytes - first) < 0) return -1;
-    }
+static int send_modes_prefix(int fd, const pty_worker_t *w) {
+    char m[128];
+    int n = 0;
+    if (w->m_alt)    n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1049h");
+    if (w->m_1000)   n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1000h");
+    if (w->m_1002)   n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1002h");
+    if (w->m_1003)   n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1003h");
+    if (w->m_1006)   n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?1006h");
+    if (w->m_bpaste) n += snprintf(m + n, sizeof(m) - (size_t)n, "\x1b[?2004h");
+    if (n > 0 && marks_write_all(fd, m, (size_t)n) < 0) return -1;
     return 0;
+}
+
+static void flush_client_out(pty_worker_t *w) {
+    if (w->client_fd < 0 || w->client_sent_seq >= w->byte_seq) return;
+    uint64_t oldest_seq = w->byte_seq - (uint64_t)w->ring_len;
+    if (!w->ring || w->client_sent_seq < oldest_seq) {
+        close(w->client_fd);
+        w->client_fd = -1;
+        return;
+    }
+    while (w->client_fd >= 0 && w->client_sent_seq < w->byte_seq) {
+        uint64_t pending = w->byte_seq - w->client_sent_seq;
+        size_t skip = w->ring_len - (size_t)pending;
+        size_t pos = (w->ring_start + skip) % PTY_RING_BUF_SIZE;
+        size_t chunk = PTY_RING_BUF_SIZE - pos;
+        if (chunk > (size_t)pending) chunk = (size_t)pending;
+        ssize_t n = write(w->client_fd, w->ring + pos, chunk);
+        if (n > 0) {
+            w->client_sent_seq += (uint64_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        close(w->client_fd);
+        w->client_fd = -1;
+        return;
+    }
+}
+
+static void reap_shell_bounded(pty_worker_t *w) {
+    if (w->shell_pid <= 1) return;
+    for (int i = 0; i < 20; i++) {
+        int st = 0;
+        pid_t r = waitpid(w->shell_pid, &st, WNOHANG);
+        if (r == w->shell_pid || (r < 0 && errno == ECHILD)) {
+            w->shell_pid = -1;
+            w->alive = false;
+            return;
+        }
+        usleep(5000);
+    }
 }
 
 static void save_meta_json(const pty_worker_t *w) {
@@ -241,8 +291,10 @@ static bool handle_ctrl_conn(pty_worker_t *w, int cfd) {
             w->alive && w->pty_master >= 0 && cols > 0 && rows > 0) {
             w->cols = (uint16_t)cols;
             w->rows = (uint16_t)rows;
+            if (wpx > 0) w->wpx = (uint16_t)wpx;
+            if (hpx > 0) w->hpx = (uint16_t)hpx;
             struct winsize ws = { .ws_row = w->rows, .ws_col = w->cols,
-                                  .ws_xpixel = (uint16_t)wpx, .ws_ypixel = (uint16_t)hpx };
+                                  .ws_xpixel = w->wpx, .ws_ypixel = w->hpx };
             ioctl(w->pty_master, TIOCSWINSZ, &ws);
             marks_write_all(cfd, "OK\n", 3);
         } else {
@@ -262,10 +314,17 @@ static bool handle_ctrl_conn(pty_worker_t *w, int cfd) {
         if (w->alive && w->pty_master >= 0 && cols > 0 && rows > 0) {
             w->cols = (uint16_t)cols;
             w->rows = (uint16_t)rows;
-            struct winsize ws = { .ws_row = w->rows, .ws_col = w->cols };
+            struct winsize ws = { .ws_row = w->rows, .ws_col = w->cols,
+                                  .ws_xpixel = w->wpx, .ws_ypixel = w->hpx };
             ioctl(w->pty_master, TIOCSWINSZ, &ws);
         }
         if (w->client_fd >= 0) { close(w->client_fd); w->client_fd = -1; }
+
+        int buf_sz = 512 * 1024;
+        setsockopt(app_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+        setsockopt(app_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+        int fl = fcntl(app_fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(app_fd, F_SETFL, fl | O_NONBLOCK);
 
         bool delta_ok = (parsed >= 3 && from_seq <= w->byte_seq &&
                          (w->byte_seq - from_seq) <= (uint64_t)w->ring_len);
@@ -275,21 +334,28 @@ static bool handle_ctrl_conn(pty_worker_t *w, int cfd) {
         int hn = snprintf(hdr, sizeof(hdr), "OK %zu %llu %d\n",
                           replay, (unsigned long long)w->byte_seq, truncated);
         if (marks_write_all(app_fd, hdr, (size_t)hn) < 0 ||
-            send_ring_tail(app_fd, w, replay, !delta_ok) < 0) {
+            (!delta_ok && send_modes_prefix(app_fd, w) < 0)) {
             close(app_fd);
             return false;
         }
-        if (!w->alive) { close(app_fd); return false; }
-        int buf_sz = 512 * 1024;
-        setsockopt(app_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
-        setsockopt(app_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
-        int fl = fcntl(app_fd, F_GETFL, 0);
-        if (fl >= 0) fcntl(app_fd, F_SETFL, fl | O_NONBLOCK);
         w->client_fd = app_fd;
+        w->client_sent_seq = w->byte_seq - (uint64_t)replay;
+        flush_client_out(w);
+        if (w->alive && w->pty_master >= 0 && !delta_ok && w->byte_seq > (uint64_t)w->ring_len) {
+            pid_t fg = tcgetpgrp(w->pty_master);
+            if (fg > 1) kill(-fg, SIGWINCH);
+        }
+        if (!w->alive && w->client_fd >= 0 && w->client_sent_seq >= w->byte_seq) {
+            close(w->client_fd);
+            w->client_fd = -1;
+        }
         return false;
     }
     if (strcmp(line, "KILL") == 0) {
-        if (w->shell_pid > 1) rootd_kill_session_tree(w->shell_pid, w->uuid);
+        if (w->shell_pid > 1) {
+            rootd_kill_session_tree(w->shell_pid, w->uuid);
+            reap_shell_bounded(w);
+        }
         marks_write_all(cfd, "OK\n", 3);
         close(cfd);
         return true;
@@ -348,10 +414,12 @@ void rootd_pty_worker_main(int id, const char *uuid, uint16_t cols, uint16_t row
                 save_meta_json(&w);
             }
         }
+        short client_events = POLLIN;
+        if (w.client_fd >= 0 && w.client_sent_seq < w.byte_seq) client_events |= POLLOUT;
         struct pollfd pfds[3] = {
             { .fd = lfd, .events = POLLIN, .revents = 0 },
             { .fd = w.pty_master, .events = POLLIN, .revents = 0 },
-            { .fd = w.client_fd, .events = POLLIN, .revents = 0 }
+            { .fd = w.client_fd, .events = client_events, .revents = 0 }
         };
         int prc = poll(pfds, 3, 500);
         if (prc <= 0) continue;
@@ -365,13 +433,17 @@ void rootd_pty_worker_main(int id, const char *uuid, uint16_t cols, uint16_t row
             ssize_t n = read(w.pty_master, buf, sizeof(buf));
             if (n > 0) {
                 ring_append(&w, buf, (size_t)n);
-                if (w.client_fd >= 0 && marks_write_all(w.client_fd, buf, (size_t)n) < 0) {
-                    close(w.client_fd); w.client_fd = -1;
-                }
+                flush_client_out(&w);
             } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
                 close(w.pty_master); w.pty_master = -1;
-                if (w.client_fd >= 0) { close(w.client_fd); w.client_fd = -1; }
+                flush_client_out(&w);
+                if (w.client_fd >= 0 && w.client_sent_seq >= w.byte_seq) {
+                    close(w.client_fd); w.client_fd = -1;
+                }
             }
+        }
+        if (w.client_fd >= 0 && (pfds[2].revents & POLLOUT)) {
+            flush_client_out(&w);
         }
         if (w.client_fd >= 0 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
             uint8_t buf[16384];
@@ -381,11 +453,14 @@ void rootd_pty_worker_main(int id, const char *uuid, uint16_t cols, uint16_t row
                 close(w.client_fd); w.client_fd = -1;
             }
         }
+        if (w.pty_master < 0 && w.client_fd >= 0 && w.client_sent_seq >= w.byte_seq) {
+            close(w.client_fd); w.client_fd = -1;
+        }
     }
 
     if (w.shell_pid > 1) {
         rootd_kill_session_tree(w.shell_pid, w.uuid);
-        waitpid(w.shell_pid, NULL, WNOHANG);
+        reap_shell_bounded(&w);
     }
     if (w.pty_master >= 0) close(w.pty_master);
     if (w.client_fd >= 0) close(w.client_fd);

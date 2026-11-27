@@ -8,11 +8,9 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.rememberDrawerState
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -20,12 +18,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.AbstractComposeView
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.content.ContextCompat
 import com.marks.terminal.service.BridgeFileHandlers
 import com.marks.terminal.service.SafHost
 import com.marks.terminal.state.TerminalAppState
 import com.marks.terminal.ui.TerminalScreen
-import kotlinx.coroutines.launch
 
 /**
  * Thin Activity entrypoint: edge-to-edge setup, SAF ActivityResult bridge,
@@ -69,45 +68,54 @@ class MainActivity : ComponentActivity(), SafHost {
 
         BridgeFileHandlers.registerSafHost(this)
         incomingIntent = intent
-        setContent {
-            val scope = rememberCoroutineScope()
-            val drawerState = rememberDrawerState(DrawerValue.Closed)
-            val appState = remember {
-                TerminalAppState(
-                    context = this,
-                    scope = scope,
-                    onDrawerToggle = { open ->
-                        scope.launch {
-                            runCatching { drawerState.snapTo(if (open) DrawerValue.Open else DrawerValue.Closed) }
-                        }
-                    },
+        val composeView = ComposeView(this).apply {
+            (this as AbstractComposeView).consumeWindowInsets = false
+            setContent {
+                val scope = rememberCoroutineScope()
+                var drawerOpen by remember { mutableStateOf(false) }
+                val appState = remember {
+                    TerminalAppState(
+                        context = this@MainActivity,
+                        scope = scope,
+                        onDrawerToggle = { open -> drawerOpen = open },
+                    )
+                }
+                activeAppState = appState
+
+                DisposableEffect(appState) {
+                    appState.startOrReconnect(resetKind = null)
+                    onDispose {
+                        activeAppState = null
+                        appState.dispose()
+                    }
+                }
+
+                LaunchedEffect(incomingIntent) {
+                    incomingIntent?.let {
+                        incomingIntent = null
+                        handleIntent(it, appState)
+                    }
+                }
+
+                TerminalScreen(
+                    state = appState,
+                    drawerOpen = drawerOpen,
+                    onDrawerOpenChange = { drawerOpen = it },
                 )
             }
-            activeAppState = appState
-
-            DisposableEffect(appState) {
-                appState.startOrReconnect(resetKind = null)
-                onDispose {
-                    activeAppState = null
-                    appState.dispose()
-                }
-            }
-
-            LaunchedEffect(incomingIntent) {
-                incomingIntent?.let {
-                    incomingIntent = null
-                    handleIntent(it, appState)
-                }
-            }
-
-            TerminalScreen(state = appState, drawerState = drawerState)
         }
+        setContentView(composeView)
     }
 
     override fun onDestroy() {
         BridgeFileHandlers.registerSafHost(null)
         consumeSaf(emptyList())
         super.onDestroy()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activeAppState?.onAppResumed()
     }
 
     override fun onStop() {

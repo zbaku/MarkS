@@ -9,9 +9,17 @@ static void on_write_pty(GhosttyTerminal terminal, void *userdata,
     (void)terminal;
     marks_vt_session_t *s = (marks_vt_session_t *)userdata;
     if (!s || !data || len == 0) return;
+    bool had_sock = false;
+    int wrc = 0;
     pthread_mutex_lock(&s->write_lock);
-    if (s->sock_fd >= 0) vt_write_all_fd(s->sock_fd, data, len);
+    if (s->sock_fd >= 0) {
+        had_sock = true;
+        wrc = vt_write_all_fd(s->sock_fd, data, len);
+    }
     pthread_mutex_unlock(&s->write_lock);
+    if (had_sock && wrc < 0) {
+        vt_mark_socket_closed_and_notify(s, NULL);
+    }
 }
 
 static void on_render_hold(GhosttyTerminal terminal, void *userdata, bool held) {
@@ -19,11 +27,11 @@ static void on_render_hold(GhosttyTerminal terminal, void *userdata, bool held) 
     marks_vt_session_t *s = (marks_vt_session_t *)userdata;
     if (!s) return;
     if (held) {
-        s->hold_start_ns = vt_monotonic_ns();
-        s->render_hold = true;
+        atomic_store_explicit(&s->hold_start_ns, vt_monotonic_ns(), memory_order_release);
+        atomic_store_explicit(&s->render_hold, true, memory_order_release);
     } else {
-        s->render_hold = false;
-        atomic_store(&s->frame_dirty_notified, false);
+        atomic_store_explicit(&s->render_hold, false, memory_order_release);
+        atomic_store_explicit(&s->frame_dirty_notified, false, memory_order_release);
     }
 }
 
@@ -265,18 +273,18 @@ static void on_clipboard_read(GhosttyTerminal terminal, void *userdata,
         return;
     }
 
-    const char *utf = (*env)->GetStringUTFChars(env, jtext, NULL);
-    jsize utf_len = (*env)->GetStringUTFLength(env, jtext);
+    size_t utf_len = 0;
+    uint8_t *utf = vt_jstring_to_utf8(env, jtext, &utf_len);
     static const char mime_str[] = "text/plain";
     GhosttyClipboardContent content = {
         .mime = { .ptr = (const uint8_t *)mime_str, .len = sizeof(mime_str) - 1 },
-        .data = { .ptr = (const uint8_t *)(utf ? utf : ""), .len = utf ? (size_t)utf_len : 0 },
+        .data = { .ptr = utf ? utf : (const uint8_t *)"", .len = utf ? utf_len : 0 },
     };
     reply.result = GHOSTTY_CLIPBOARD_READ_RESULT_SUCCESS;
     reply.contents = &content;
     reply.contents_len = 1;
     req->reply(req, &reply);
-    if (utf) (*env)->ReleaseStringUTFChars(env, jtext, utf);
+    free(utf);
     (*env)->DeleteLocalRef(env, jtext);
     vt_release_jni_env(s, attached);
 }

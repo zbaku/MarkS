@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.system.Os
 import android.util.Log
 import java.io.File
@@ -20,8 +22,14 @@ class NetworkDnsSync(private val context: Context) {
     private val targetFile = File(context.filesDir, "run/net/resolv.conf")
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = syncFromNetwork(network)
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = syncAddresses(linkProperties)
+        override fun onAvailable(network: Network) = syncCurrent()
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = syncCurrent()
+        override fun onLost(network: Network) = syncCurrent()
+    }
+
+    private val vpnCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = syncCurrent()
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = syncCurrent()
         override fun onLost(network: Network) = syncCurrent()
     }
 
@@ -30,51 +38,83 @@ class NetworkDnsSync(private val context: Context) {
         syncCurrent()
         runCatching { cm?.registerDefaultNetworkCallback(callback) }
             .onFailure { Log.w(TAG, "Failed to register default network callback", it) }
+        runCatching {
+            val vpnReq = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            cm?.registerNetworkCallback(vpnReq, vpnCallback)
+        }.onFailure { Log.w(TAG, "Failed to register VPN network callback", it) }
     }
 
     fun stop() {
         if (!started.compareAndSet(true, false)) return
         runCatching { cm?.unregisterNetworkCallback(callback) }
+        runCatching { cm?.unregisterNetworkCallback(vpnCallback) }
     }
 
     fun syncCurrent() {
-        val active = cm?.activeNetwork
-        val props = if (active != null) cm?.getLinkProperties(active) else null
-        syncAddresses(props)
+        val (selected, allowFallback) = selectDnsServers(collectVpnDnsServers(), collectActiveDnsServers())
+        writeAtomicResolvConf(targetFile, selected, allowFallback)
     }
 
-    private fun syncFromNetwork(network: Network) {
-        val props = runCatching { cm?.getLinkProperties(network) }.getOrNull()
-        syncAddresses(props)
+    private fun collectVpnDnsServers(): List<String> {
+        val manager = cm ?: return emptyList()
+        val result = ArrayList<String>()
+        runCatching {
+            @Suppress("DEPRECATION")
+            manager.allNetworks.forEach { net ->
+                val caps = manager.getNetworkCapabilities(net)
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+                    manager.getLinkProperties(net)?.dnsServers?.forEach { addr ->
+                        addr.hostAddress?.trim()?.takeIf { it.isNotEmpty() }?.let(result::add)
+                    }
+                }
+            }
+        }
+        return result
     }
 
-    private fun syncAddresses(props: LinkProperties?) {
-        val dns = props?.dnsServers?.mapNotNull { it.hostAddress?.trim() }.orEmpty()
-        writeAtomicResolvConf(targetFile, dns)
+    private fun collectActiveDnsServers(): List<String> {
+        val manager = cm ?: return emptyList()
+        val result = ArrayList<String>()
+        manager.activeNetwork?.let { active ->
+            manager.getLinkProperties(active)?.dnsServers?.forEach { addr ->
+                addr.hostAddress?.trim()?.takeIf { it.isNotEmpty() }?.let(result::add)
+            }
+        }
+        return result
     }
 
     companion object {
         private const val TAG = "NetworkDnsSync"
         private val FALLBACK_DNS = listOf("8.8.8.8", "223.5.5.5")
 
-        fun formatResolvConf(dnsAddresses: List<String>): String {
-            val ordered = LinkedHashSet<String>()
+        fun selectDnsServers(vpnDns: List<String>, activeDns: List<String>): Pair<List<String>, Boolean> =
+            if (vpnDns.isNotEmpty()) vpnDns to false else activeDns to true
+
+        fun formatResolvConf(dnsAddresses: List<String>, allowFallback: Boolean = true): String {
+            val ipv4 = LinkedHashSet<String>()
+            val ipv6 = LinkedHashSet<String>()
             dnsAddresses.forEach { raw ->
                 val clean = raw.substringBefore('%').trim()
                 if (clean.isNotEmpty() && !clean.contains('\n') && !clean.contains('\r')) {
-                    ordered.add(clean)
+                    if (clean.contains(':')) ipv6.add(clean) else ipv4.add(clean)
                 }
             }
-            FALLBACK_DNS.forEach { ordered.add(it) }
+            if (allowFallback && ipv4.isEmpty()) {
+                FALLBACK_DNS.forEach { ipv4.add(it) }
+            }
             return buildString {
                 append("options timeout:1 attempts:2\n")
-                ordered.forEach { ip -> append("nameserver ").append(ip).append('\n') }
+                ipv4.forEach { ip -> append("nameserver ").append(ip).append('\n') }
+                ipv6.forEach { ip -> append("nameserver ").append(ip).append('\n') }
             }
         }
 
-        fun writeAtomicResolvConf(target: File, dnsAddresses: List<String>): Boolean {
+        fun writeAtomicResolvConf(target: File, dnsAddresses: List<String>, allowFallback: Boolean = true): Boolean {
             target.parentFile?.mkdirs()
-            val content = formatResolvConf(dnsAddresses).toByteArray(Charsets.UTF_8)
+            val content = formatResolvConf(dnsAddresses, allowFallback).toByteArray(Charsets.UTF_8)
             val tmp = File(target.parentFile, "${target.name}.tmp.${ProcessHelper.pidOrTid()}")
             return runCatching {
                 FileOutputStream(tmp).use { fos ->

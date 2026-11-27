@@ -12,7 +12,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.zip.CRC32
 
 class TerminalScrollbackManagerTest {
     @get:Rule
@@ -105,12 +111,21 @@ class TerminalScrollbackManagerTest {
         assertEquals(12345L, loaded.byteSeq)
         assertArrayEquals(payload, loaded.payload)
 
-        // Corrupt last byte and confirm CRC guard rejects it.
+        // Corrupt last byte (payload) and confirm CRC guard rejects it.
         val snapFile = File(dir, "sess-abc.snap")
         val bytes = snapFile.readBytes()
         bytes[bytes.lastIndex] = (bytes.last().toInt() xor 0xFF).toByte()
         snapFile.writeBytes(bytes)
         assertNull(mgr.loadSnapshot("sess-abc"))
+
+        // Corrupt header byteSeq (offset 23) on a fresh valid snapshot and confirm CRC rejects header tampering (#9).
+        assertTrue(mgr.saveSnapshot("sess-hdr", 90, 40, byteSeq = 12345L, payload = payload, nowMs = 999L))
+        val hdrFile = File(dir, "sess-hdr.snap")
+        val hdrBytes = hdrFile.readBytes()
+        hdrBytes[23] = (hdrBytes[23].toInt() xor 0x01).toByte()
+        hdrFile.writeBytes(hdrBytes)
+        assertNull(mgr.loadSnapshot("sess-hdr"))
+        assertFalse(hdrFile.exists())
 
         // Prune stale files and leftover .tmp.
         mgr.saveSnapshot("keep-1", 80, 24, 10L, byteArrayOf(1))
@@ -172,5 +187,76 @@ class TerminalScrollbackManagerTest {
         )
         assertEquals(CompressOutcome.COMPRESSED, mgr.maybeCompressIncremental(high))
         assertEquals(1, high.compressFullCalls)
+    }
+
+    @Test
+    fun loadSnapshot_notifiesAndDeletesObsoleteV1SnapshotInsteadOfSilentDrop() {
+        val dir = tempFolder.newFolder("snaps_v1")
+        val payload = "legacy-v1-data".encodeToByteArray()
+        val crc = CRC32().apply { update(payload) }.value
+        val v1Bytes = ByteArrayOutputStream().use { bos ->
+            DataOutputStream(bos).use { dos ->
+                dos.writeInt(0x4D535631) // SNAPSHOT_MAGIC
+                dos.writeInt(1)          // legacy v1
+                dos.writeInt(80)
+                dos.writeInt(24)
+                dos.writeLong(100L)
+                dos.writeLong(1L)
+                dos.writeLong(crc)
+                dos.writeInt(payload.size)
+                dos.write(payload)
+            }
+            bos.toByteArray()
+        }
+        val legacyFile = File(dir, "legacy-u1.snap").apply { writeBytes(v1Bytes) }
+        assertTrue(legacyFile.isFile)
+
+        val discarded = mutableListOf<Pair<String, String>>()
+        val mgr = TerminalScrollbackManager(dir) { uuid, reason -> discarded += uuid to reason }
+        assertNull(mgr.loadSnapshot("legacy-u1"))
+        assertFalse(legacyFile.exists())
+        assertEquals(listOf("legacy-u1" to "version_mismatch:1->3"), discarded)
+    }
+
+    @Test
+    fun concurrentSaveAndPruneOnSameUuid_neverCorruptsOrLeavesTempFiles() {
+        val dir = tempFolder.newFolder("snaps_concurrent")
+        val mgr = TerminalScrollbackManager(dir)
+        val uuid = "same-uuid-1"
+        assertTrue(mgr.saveSnapshot(uuid, 80, 24, 1L, byteArrayOf(1, 2, 3, 4)))
+
+        val pool = Executors.newFixedThreadPool(4)
+        val gate = CountDownLatch(1)
+        val errors = mutableListOf<Throwable>()
+        val tasks = (0 until 4).map { tid ->
+            pool.submit {
+                gate.await()
+                runCatching {
+                    repeat(20) { step ->
+                        if (tid % 2 == 0) {
+                            assertTrue(
+                                mgr.saveSnapshot(
+                                    uuid,
+                                    80,
+                                    24,
+                                    (step + 2).toLong(),
+                                    byteArrayOf(tid.toByte(), step.toByte(), 7, 9),
+                                ),
+                            )
+                        } else {
+                            mgr.pruneSnapshots(setOf(uuid))
+                            assertNotNull(mgr.loadSnapshot(uuid))
+                        }
+                    }
+                }.onFailure { synchronized(errors) { errors += it } }
+            }
+        }
+        gate.countDown()
+        tasks.forEach { it.get(15, TimeUnit.SECONDS) }
+        pool.shutdownNow()
+
+        assertTrue("Unexpected concurrent snapshot errors: $errors", errors.isEmpty())
+        assertNotNull(mgr.loadSnapshot(uuid))
+        assertTrue(dir.listFiles().orEmpty().none { it.name.endsWith(".snap.tmp") })
     }
 }

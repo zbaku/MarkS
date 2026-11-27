@@ -137,6 +137,15 @@ class SessionLifecycleManager(
     }
 
     @Synchronized
+    fun markDetached(id: Int) {
+        records[id]?.let {
+            if (it.state == SessionState.ATTACHING || it.state == SessionState.RUNNING) {
+                records[id] = it.copy(state = SessionState.DETACHED)
+            }
+        }
+    }
+
+    @Synchronized
     fun markAttached(id: Int): SessionLifecycleEvent.SessionAttached? {
         val rec = records[id] ?: return null
         if (!rec.isAlive) return null
@@ -182,7 +191,9 @@ class SessionLifecycleManager(
         records.keys.retainAll { it in daemonById.keys }
 
         daemonList.forEach { info ->
-            val old = records[info.id]
+            val old = records[info.id]?.takeIf {
+                it.uuid == info.uuid || it.uuid.isBlank() || info.uuid.isBlank()
+            }
             val saved = if (info.uuid.isNotBlank()) metaStore.get(info.uuid) else null
             val fg = fgMap[info.id]
             val targetState = when {
@@ -261,15 +272,17 @@ class SessionLifecycleManager(
 
     suspend fun killSession(id: Int): SessionLifecycleEvent =
         sessionMutex.withLock {
-            val currentCount = synchronized(this) { snapshotRecords().size }
-            if (currentCount <= 1) {
-                return@withLock SessionLifecycleEvent.LastSessionProtected(id)
-            }
             val uuid = synchronized(this) {
-                val rec = records[id]
-                records[id]?.let { records[id] = it.copy(state = SessionState.CLOSING) }
-                rec?.uuid.orEmpty()
-            }
+                val visible = snapshotRecords()
+                val target = records[id]
+                val aliveCount = visible.count { it.isAlive }
+                if (visible.size <= 1 || (target?.isAlive == true && aliveCount <= 1)) {
+                    null
+                } else {
+                    target?.let { records[id] = it.copy(state = SessionState.CLOSING) }
+                    target?.uuid.orEmpty()
+                }
+            } ?: return@withLock SessionLifecycleEvent.LastSessionProtected(id)
             backend.killSession(id)
             synchronized(this) {
                 records.remove(id)

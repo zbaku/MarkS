@@ -5,7 +5,7 @@
 #include <string.h>
 
 static bool selection_matches_exact_case(marks_vt_session_t *s, const GhosttySelection *sel) {
-    if (!s->search_case_sensitive || !s->search_needle || !*s->search_needle) return true;
+    if (!s->search_case_sensitive || !s->search_needle || s->search_needle_len == 0) return true;
     GhosttyFormatter fmt = NULL;
     if (ghostty_formatter_terminal_new(NULL, &fmt, s->terminal) != GHOSTTY_SUCCESS) return false;
     GhosttyFormatterFormat emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
@@ -19,18 +19,34 @@ static bool selection_matches_exact_case(marks_vt_session_t *s, const GhosttySel
     GhosttyResult rc = ghostty_formatter_format_alloc(fmt, NULL, &buf, &len);
     ghostty_formatter_free(fmt);
     if (rc != GHOSTTY_SUCCESS || !buf) return false;
-    size_t nlen = strlen(s->search_needle);
+    size_t nlen = s->search_needle_len;
     bool exact = (len == nlen && memcmp(buf, s->search_needle, nlen) == 0);
     ghostty_free(NULL, buf, len);
     return exact;
 }
 
-static size_t count_filtered_matches(marks_vt_session_t *s) {
+static bool selections_equal(const GhosttySelection *a, const GhosttySelection *b) {
+    return a->start.node == b->start.node && a->start.x == b->start.x && a->start.y == b->start.y &&
+           a->end.node == b->end.node && a->end.x == b->end.x && a->end.y == b->end.y;
+}
+
+static size_t collect_filtered_stats(marks_vt_session_t *s, jint *out_sel_idx) {
+    if (out_sel_idx) *out_sel_idx = -1;
     size_t raw_total = 0;
-    if (ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &raw_total) != GHOSTTY_SUCCESS) {
+    if (ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &raw_total) != GHOSTTY_SUCCESS ||
+        raw_total == 0) {
         return 0;
     }
-    if (!s->search_case_sensitive || raw_total == 0) return raw_total;
+    if (!s->search_case_sensitive) {
+        size_t raw_idx = 0;
+        if (out_sel_idx &&
+            ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &raw_idx) == GHOSTTY_SUCCESS &&
+            raw_idx < raw_total) {
+            *out_sel_idx = (jint)raw_idx;
+        }
+        return raw_total;
+    }
+
     GhosttySelectionBuffer sb = { .ptr = NULL, .cap = 0, .len = 0 };
     if (ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_MATCHES, &sb) != GHOSTTY_OUT_OF_SPACE || sb.len == 0) {
         return 0;
@@ -38,19 +54,22 @@ static size_t count_filtered_matches(marks_vt_session_t *s) {
     sb.ptr = calloc(sb.len, sizeof(GhosttySelection));
     if (!sb.ptr) return 0;
     sb.cap = sb.len;
+
+    GhosttySelection cur = {0};
+    bool has_cur = (ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &cur) == GHOSTTY_SUCCESS);
+
     size_t matched = 0;
     if (ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_MATCHES, &sb) == GHOSTTY_SUCCESS) {
         for (size_t i = 0; i < sb.len; i++) {
-            if (selection_matches_exact_case(s, &sb.ptr[i])) matched++;
+            if (!selection_matches_exact_case(s, &sb.ptr[i])) continue;
+            if (has_cur && out_sel_idx && *out_sel_idx < 0 && selections_equal(&cur, &sb.ptr[i])) {
+                *out_sel_idx = (jint)matched;
+            }
+            matched++;
         }
     }
     free(sb.ptr);
     return matched;
-}
-
-static bool selections_equal(const GhosttySelection *a, const GhosttySelection *b) {
-    return a->start.node == b->start.node && a->start.x == b->start.x && a->start.y == b->start.y &&
-           a->end.node == b->end.node && a->end.x == b->end.x && a->end.y == b->end.y;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -60,31 +79,40 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeSearchStart(
     marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
     if (!s) return JNI_FALSE;
 
-    const char *q = jquery ? (*env)->GetStringUTFChars(env, jquery, NULL) : NULL;
-    jsize qlen = jquery ? (*env)->GetStringUTFLength(env, jquery) : 0;
+    size_t qlen = 0;
+    uint8_t *q = vt_jstring_to_utf8(env, jquery, &qlen);
 
     pthread_mutex_lock(&s->lock);
     if (!s->search && ghostty_search_new(NULL, &s->search, s->terminal) != GHOSTTY_SUCCESS) {
         pthread_mutex_unlock(&s->lock);
-        if (q) (*env)->ReleaseStringUTFChars(env, jquery, q);
+        free(q);
         return JNI_FALSE;
     }
     free(s->search_needle);
-    s->search_needle = (q && qlen > 0) ? strndup(q, (size_t)qlen) : NULL;
+    s->search_needle = NULL;
+    s->search_needle_len = 0;
+    if (q && qlen > 0) {
+        s->search_needle = malloc(qlen + 1u);
+        if (s->search_needle) {
+            memcpy(s->search_needle, q, qlen);
+            s->search_needle[qlen] = '\0';
+            s->search_needle_len = qlen;
+        }
+    }
     s->search_case_sensitive = (case_sensitive == JNI_TRUE);
 
     GhosttySearchScroll scroll_mode = GHOSTTY_SEARCH_SCROLL_IF_NEEDED;
     ghostty_search_set(s->search, GHOSTTY_SEARCH_OPT_SELECT_SCROLL, &scroll_mode);
     GhosttyResult rc;
     if (q && qlen > 0) {
-        GhosttyString needle = { .ptr = (const uint8_t *)q, .len = (size_t)qlen };
+        GhosttyString needle = { .ptr = q, .len = qlen };
         rc = ghostty_search_set(s->search, GHOSTTY_SEARCH_OPT_NEEDLE, &needle);
         if (rc == GHOSTTY_SUCCESS) ghostty_search_feed(s->search);
     } else {
         rc = ghostty_search_set(s->search, GHOSTTY_SEARCH_OPT_NEEDLE, NULL);
     }
     pthread_mutex_unlock(&s->lock);
-    if (q) (*env)->ReleaseStringUTFChars(env, jquery, q);
+    free(q);
     return (rc == GHOSTTY_SUCCESS) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -109,13 +137,24 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeSearchStep(JNIEnv *env, jclass cl
         }
     }
     ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_STATUS, &status);
-    total = (status == GHOSTTY_SEARCH_STATUS_COMPLETE) ? count_filtered_matches(s) : 0;
-    if (status != GHOSTTY_SEARCH_STATUS_COMPLETE) {
+    if (status == GHOSTTY_SEARCH_STATUS_COMPLETE) {
+        total = collect_filtered_stats(s, &sel_idx);
+        if (s->search_case_sensitive && total > 0 && sel_idx < 0) {
+            size_t raw_total = 0;
+            ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &raw_total);
+            for (size_t tries = 0; tries < raw_total; tries++) {
+                if (ghostty_search_select_next(s->search) != GHOSTTY_SUCCESS) break;
+                GhosttySelection m = {0};
+                if (ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &m) == GHOSTTY_SUCCESS &&
+                    selection_matches_exact_case(s, &m)) {
+                    break;
+                }
+            }
+            total = collect_filtered_stats(s, &sel_idx);
+        }
+    } else {
         ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total);
-    }
-    size_t raw_idx = 0;
-    if (ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &raw_idx) == GHOSTTY_SUCCESS) {
-        sel_idx = (jint)raw_idx;
+        sel_idx = -1;
     }
     pthread_mutex_unlock(&s->lock);
 
@@ -150,12 +189,9 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeSearchSelect(
             break;
         }
     }
-    total = (jint)count_filtered_matches(s);
-    if (found) {
-        size_t idx = 0;
-        if (ghostty_search_get(s->search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &idx) == GHOSTTY_SUCCESS) {
-            sel_idx = (jint)idx;
-        }
+    total = (jint)collect_filtered_stats(s, &sel_idx);
+    if (!found) {
+        sel_idx = -1;
     }
     pthread_mutex_unlock(&s->lock);
     if (found) vt_notify_frame_dirty(s);
@@ -220,6 +256,7 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeSearchClear(JNIEnv *env, jclass c
     pthread_mutex_lock(&s->lock);
     free(s->search_needle);
     s->search_needle = NULL;
+    s->search_needle_len = 0;
     s->search_case_sensitive = false;
     if (s->search) ghostty_search_set(s->search, GHOSTTY_SEARCH_OPT_NEEDLE, NULL);
     pthread_mutex_unlock(&s->lock);

@@ -12,6 +12,7 @@ import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -91,18 +92,36 @@ class AndroidBridgeServer(
                 runCatching { client.close() }
                 continue
             }
-            if (!concurrencyLimit.tryAcquire(250L, TimeUnit.MILLISECONDS)) {
+            val acquired = try {
+                concurrencyLimit.tryAcquire(250L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                runCatching { client.close() }
+                if (!running.get()) break
+                continue
+            }
+            if (!acquired) {
                 sendQuickError(client, "", "ERR_BUSY", "Bridge worker pool busy")
                 runCatching { client.close() }
                 continue
             }
-            pool.execute {
-                try {
-                    handleClient(client)
-                } finally {
-                    concurrencyLimit.release()
-                    runCatching { client.close() }
+            try {
+                pool.execute {
+                    try {
+                        handleClient(client)
+                    } finally {
+                        concurrencyLimit.release()
+                        runCatching { client.close() }
+                    }
                 }
+            } catch (_: RejectedExecutionException) {
+                concurrencyLimit.release()
+                runCatching { client.close() }
+                if (!running.get()) break
+            } catch (t: Throwable) {
+                concurrencyLimit.release()
+                runCatching { client.close() }
+                if (!running.get()) break
+                Log.e(TAG, "Bridge dispatch error", t)
             }
         }
     }
@@ -118,9 +137,7 @@ class AndroidBridgeServer(
             client.soTimeout = req.timeout_ms.coerceIn(MIN_TIMEOUT_MS, timeoutLimit)
 
             val outcome = if (req.operation in AndroidBridgeProtocol.NON_IDEMPOTENT_OPS && reqId.isNotBlank()) {
-                idempotencyCache.get(reqId) ?: handler.handle(req, frame.binaryPayload).also {
-                    if (it.response.ok) idempotencyCache.put(reqId, it)
-                }
+                idempotencyCache.getOrExecute(reqId) { handler.handle(req, frame.binaryPayload) }
             } else {
                 handler.handle(req, frame.binaryPayload)
             }

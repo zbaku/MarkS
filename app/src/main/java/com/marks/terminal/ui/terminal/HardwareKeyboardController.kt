@@ -87,8 +87,15 @@ class HardwareKeyboardController(
         return true
     }
 
-    fun onKeyUp(keyCode: Int, @Suppress("UNUSED_PARAMETER") event: KeyEvent): Boolean {
+    fun onKeyUp(keyCode: Int, @Suppress("UNUSED_PARAMETER") event: KeyEvent): Boolean =
+        onKeyUp(keyCode)
+
+    fun onKeyUp(keyCode: Int): Boolean {
         if (isIgnoredSystemOrModifierKey(keyCode)) return false
+        if (keyCode == lastKeyDownCode) {
+            lastKeyDownCode = KeyEvent.KEYCODE_UNKNOWN
+            lastKeyDownTime = -1L
+        }
         return GhosttyKeyMapper.mapAndroidKeyCode(keyCode) != GhosttyNative.KEY_UNIDENTIFIED
     }
 

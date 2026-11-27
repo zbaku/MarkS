@@ -8,3 +8,4 @@ local.properties
 build/
 app/build/
 *.apk
+app/src/main/assets/ubuntu-26.04-lts-full-arm64.tar.gz

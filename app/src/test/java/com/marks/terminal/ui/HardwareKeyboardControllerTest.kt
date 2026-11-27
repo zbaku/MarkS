@@ -93,4 +93,16 @@ class HardwareKeyboardControllerTest {
         assertTrue(ctrl.onKeyDown(KeyEvent.KEYCODE_ENTER, 0, '\n'.code, eventTime = 31))
         assertEquals(1, keys.size)
     }
+
+    @Test
+    fun consecutiveIdenticalLettersWithKeyUpInSameMillisecond_areNotDropped() {
+        val (ctrl, data) = createHarness()
+        val keys = data.first
+
+        assertTrue(ctrl.onKeyDown(KeyEvent.KEYCODE_T, 0, 't'.code, eventTime = 50))
+        assertTrue(ctrl.onKeyUp(KeyEvent.KEYCODE_T))
+        assertTrue(ctrl.onKeyDown(KeyEvent.KEYCODE_T, 0, 't'.code, eventTime = 50))
+        assertEquals(2, keys.size)
+        assertEquals(listOf("t", "t"), keys.map { it.utf })
+    }
 }
