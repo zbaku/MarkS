@@ -3,7 +3,6 @@ package com.marks.terminal.ui.terminal
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
@@ -61,7 +60,7 @@ internal class PtySyncTracker {
 
 /**
  * Modular terminal View shell owning font metrics, WindowInsetsAnimationCompat
- * debounced resize, left-edge gesture exclusion, and collaborator delegation.
+ * debounced resize, and collaborator delegation.
  */
 class GhosttyTerminalView @JvmOverloads constructor(
     context: Context,
@@ -71,9 +70,6 @@ class GhosttyTerminalView @JvmOverloads constructor(
 
     var onTerminalResize: ((cols: Int, rows: Int, cellW: Int, cellH: Int) -> Unit)? = null
     var onStickyModifiersChanged: ((ctrl: Boolean, alt: Boolean) -> Unit)? = null
-    var onRequestOpenDrawer: (() -> Unit)? = null
-    var onDrawerDragDelta: ((totalDxPx: Float) -> Unit)? = null
-    var onDrawerDragFinished: ((shouldOpen: Boolean) -> Unit)? = null
     var onFontSizeChanged: ((Float) -> Unit)? = null
     var onSelectionChanged: ((SelectionAnchorRect) -> Unit)? = null
     var onScrolledOffBottomChanged: ((Boolean) -> Unit)? = null
@@ -105,7 +101,6 @@ class GhosttyTerminalView @JvmOverloads constructor(
     private var imeSettleResizeRunnable: Runnable? = null
     private var pendingResizeRunnable: Runnable? = null
     private var pendingPtyResizeRunnable: Runnable? = null
-    private val exclusionRects = listOf(Rect())
     private var searchHighlights: IntArray? = null
     private var lastScrolledOffBottom = false
 
@@ -186,9 +181,6 @@ class GhosttyTerminalView @JvmOverloads constructor(
         onScaleEnded = { scheduleDebouncedResize() },
         getStickyMods = { imeBridge.translator.currentMods() },
         onShowKeyboard = { showSoftKeyboard() },
-        onOpenDrawer = { onRequestOpenDrawer?.invoke() },
-        onDrawerDragDelta = { dx -> onDrawerDragDelta?.invoke(dx) },
-        onDrawerDragFinished = { open -> onDrawerDragFinished?.invoke(open) },
         onRefreshFrame = { force -> refreshFrame(force) },
         onScrolledOffChanged = { off -> notifyScrolledOffIfChanged(off) },
         getGridOriginY = { currentTotalGridY() },
@@ -467,17 +459,6 @@ class GhosttyTerminalView @JvmOverloads constructor(
             scheduleDebouncedResize(delayMs = 96L)
         }
         invalidate()
-    }
-
-    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        super.onLayout(changed, left, top, right, bottom)
-        val h = bottom - top
-        val dp = resources.displayMetrics.density
-        val exclW = (32f * dp).roundToInt()
-        val exclH = (196f * dp).roundToInt().coerceAtMost(max(1, h))
-        val exclTop = ((h * 0.53f) - exclH * 0.5f).roundToInt().coerceIn(0, max(0, h - exclH))
-        exclusionRects[0].set(0, exclTop, exclW, exclTop + exclH)
-        systemGestureExclusionRects = exclusionRects
     }
 
     private fun applyResizeNow(forceSessionResize: Boolean = false, notifyPtyNow: Boolean = true) {

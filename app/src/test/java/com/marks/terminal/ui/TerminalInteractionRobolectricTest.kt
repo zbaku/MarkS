@@ -84,7 +84,6 @@ class TerminalInteractionRobolectricTest {
             onScaleEnded = {},
             getStickyMods = { 0 },
             onShowKeyboard = {},
-            onOpenDrawer = {},
             onRefreshFrame = {},
             onScrolledOffChanged = {},
         )

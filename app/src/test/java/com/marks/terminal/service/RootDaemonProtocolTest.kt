@@ -94,6 +94,39 @@ class RootDaemonProtocolTest {
     }
 
     @Test
+    fun parseForegroundInfo_extractsInterpreterScriptName() {
+        val codebuddy = RootDaemonManager.parseForegroundInfo("OK /root\tnode /usr/local/bin/codebuddy")
+        assertEquals("codebuddy", codebuddy?.processName)
+
+        val codebuddyWithFlags = RootDaemonManager.parseForegroundInfo(
+            "OK /root\t/usr/bin/node --max-old-space-size=4096 /usr/local/lib/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy --resume",
+        )
+        assertEquals("codebuddy", codebuddyWithFlags?.processName)
+
+        val genericEntry = RootDaemonManager.parseForegroundInfo(
+            "OK /root\tnode /usr/local/lib/node_modules/@anthropic-ai/claude-code/dist/cli.js",
+        )
+        assertEquals("claude-code", genericEntry?.processName)
+
+        val envWrapped = RootDaemonManager.parseForegroundInfo(
+            "OK /root\t/usr/bin/env NODE_ENV=production node /usr/local/bin/codebuddy",
+        )
+        assertEquals("codebuddy", envWrapped?.processName)
+
+        val pyScript = RootDaemonManager.parseForegroundInfo("OK /root\tpython3 /root/train.py --epochs 5")
+        assertEquals("train.py", pyScript?.processName)
+
+        val shScript = RootDaemonManager.parseForegroundInfo("OK /root\tbash /tmp/deploy.sh")
+        assertEquals("deploy.sh", shScript?.processName)
+
+        val nodeEval = RootDaemonManager.parseForegroundInfo("OK /root\tnode -e console.log(1)")
+        assertEquals("node", nodeEval?.processName)
+
+        val nodeRepl = RootDaemonManager.parseForegroundInfo("OK /root\tnode")
+        assertEquals("node", nodeRepl?.processName)
+    }
+
+    @Test
     fun parseHealthResponse_decodesDaemonJsonFields() {
         val health = RootDaemonManager.parseHealthResponse(
             """OK {"proto":2,"pid":1234,"holderPid":1235,"sessions":3,"alive":2,"nsOk":true}""",

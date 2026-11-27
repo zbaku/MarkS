@@ -1,8 +1,10 @@
 package com.marks.terminal.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,8 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -30,13 +30,13 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.marks.terminal.vt.GhosttyNative
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -84,8 +84,7 @@ object LockedExtraKeysSpec {
 }
 
 /**
- * Fixed 2x7 (14-key) ExtraKeysBar matching the locked prototype:
- * #0E0F12 dock, 41dp keys, 5dp gaps, 7dp radius, vector arrows/swap, 320->55ms repeat.
+ * Fixed 2x7 (14-key) ExtraKeysBar styled strictly with MarksTheme tokens.
  */
 @Composable
 fun ExtraKeysBar(
@@ -95,20 +94,39 @@ fun ExtraKeysBar(
     onAction: (ExtraKeyAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val animationsEnabled = rememberAnimationsEnabled()
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(Color(0xFF0E0F12)),
+            .background(MarksTheme.chrome),
     ) {
-        HorizontalDivider(thickness = 1.dp, color = Color(0x14FFFFFF))
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 5.dp, end = 5.dp, top = 6.dp, bottom = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+                .padding(
+                    start = MarksTheme.extraKeysHorizontalPadding,
+                    end = MarksTheme.extraKeysHorizontalPadding,
+                    top = MarksTheme.extraKeysTopPadding,
+                    bottom = MarksTheme.extraKeysTopPadding,
+                ),
+            verticalArrangement = Arrangement.spacedBy(MarksTheme.extraKeysGap),
         ) {
-            ExtraKeysRow(LockedExtraKeysSpec.row1, ctrlActive, altActive, vibrationEnabled, onAction)
-            ExtraKeysRow(LockedExtraKeysSpec.row2, ctrlActive, altActive, vibrationEnabled, onAction)
+            ExtraKeysRow(
+                specs = LockedExtraKeysSpec.row1,
+                ctrlActive = ctrlActive,
+                altActive = altActive,
+                vibrationEnabled = vibrationEnabled,
+                animationsEnabled = animationsEnabled,
+                onAction = onAction,
+            )
+            ExtraKeysRow(
+                specs = LockedExtraKeysSpec.row2,
+                ctrlActive = ctrlActive,
+                altActive = altActive,
+                vibrationEnabled = vibrationEnabled,
+                animationsEnabled = animationsEnabled,
+                onAction = onAction,
+            )
         }
     }
 }
@@ -119,11 +137,12 @@ private fun ExtraKeysRow(
     ctrlActive: Boolean,
     altActive: Boolean,
     vibrationEnabled: Boolean,
+    animationsEnabled: Boolean,
     onAction: (ExtraKeyAction) -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalArrangement = Arrangement.spacedBy(MarksTheme.extraKeysGap),
     ) {
         for (spec in specs) {
             val active = (spec.action is ExtraKeyAction.ToggleCtrl && ctrlActive) ||
@@ -132,6 +151,7 @@ private fun ExtraKeysRow(
                 spec = spec,
                 active = active,
                 vibrationEnabled = vibrationEnabled,
+                animationsEnabled = animationsEnabled,
                 onAction = onAction,
                 modifier = Modifier.weight(1f),
             )
@@ -144,32 +164,35 @@ private fun ExtraKeyCap(
     spec: ExtraKeySpec,
     active: Boolean,
     vibrationEnabled: Boolean,
+    animationsEnabled: Boolean,
     onAction: (ExtraKeyAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var pressed by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(7.dp)
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) MarksTheme.extraKeyPressScale else 1f,
+        animationSpec = if (animationsEnabled) tween(MarksTheme.extraKeyPressDurationMs) else snap(),
+        label = "extraKeyScale",
+    )
     val bg = when {
-        active -> Color(0xFF2F6FEB)
-        pressed -> Color(0xFF2C303D)
-        spec.kind == KeyCapKind.NAV -> Color(0xFF22252D)
-        else -> Color(0xFF1B1D23)
+        active -> MarksTheme.accent
+        pressed -> MarksTheme.keyPress
+        else -> MarksTheme.key
     }
-    val fg = when {
-        active -> Color.White
-        spec.kind == KeyCapKind.SUB -> Color(0xFFC2CAD6)
-        else -> Color(0xFFE4E8F0)
-    }
+    val fg = if (active) MarksTheme.terminal else MarksTheme.keyLabel
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .height(41.dp)
-            .clip(shape)
+            .height(MarksTheme.extraKeyHeight)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(MarksTheme.shape)
             .background(bg)
-            .border(0.5.dp, Color(0x17FFFFFF), shape)
             .pointerInput(spec, vibrationEnabled) {
                 detectTapGestures(
                     onPress = {
@@ -201,14 +224,11 @@ private fun ExtraKeyCap(
             else -> Text(
                 text = spec.label,
                 color = fg,
-                fontSize = when (spec.kind) {
-                    KeyCapKind.SYMBOL -> 15.sp
-                    KeyCapKind.SUB -> 10.5.sp
-                    else -> 11.sp
-                },
+                fontSize = MarksTheme.extraKeyTextSize,
                 fontFamily = if (spec.kind == KeyCapKind.SYMBOL) FontFamily.Monospace else FontFamily.Default,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
+                softWrap = false,
             )
         }
     }

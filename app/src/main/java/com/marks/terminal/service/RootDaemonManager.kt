@@ -100,6 +100,103 @@ object RootDaemonManager {
         return NewSessionResult(id = id, uuid = uuid)
     }
 
+    private val INTERPRETER_NAMES = setOf(
+        "node", "nodejs", "bun", "deno",
+        "python", "python2", "python3",
+        "ruby", "perl", "php",
+        "sh", "bash", "zsh", "dash", "ash",
+    )
+
+    private val INTERPRETER_INLINE_FLAGS = setOf(
+        "-m", "-c", "-e", "--eval", "-p", "--print",
+    )
+
+    private val INTERPRETER_VALUE_FLAGS = setOf(
+        "-r", "--require", "--import", "--loader", "--env-file", "--conditions",
+    )
+
+    private val GENERIC_SCRIPT_ENTRYPOINTS = setOf(
+        "cli.js", "cli.mjs", "cli.cjs",
+        "index.js", "index.mjs", "index.cjs",
+        "main.js", "main.mjs", "main.cjs",
+        "bin.js", "run.js", "app.js",
+        "main.py", "__main__.py",
+    )
+
+    private val GENERIC_PACKAGE_DIRS = setOf(
+        "bin", "dist", "build", "lib", "src", "out", "cjs", "esm",
+    )
+
+    private fun isInterpreterBinary(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower in INTERPRETER_NAMES || lower.startsWith("python3.") || lower.startsWith("python2.")
+    }
+
+    private fun extractScriptDisplayName(scriptPath: String, fallback: String): String {
+        val parts = scriptPath.trimEnd('/').split('/').filter { it.isNotEmpty() }
+        val base = parts.lastOrNull().orEmpty()
+        if (base.isBlank()) return fallback
+        if (base.lowercase() in GENERIC_SCRIPT_ENTRYPOINTS) {
+            for (idx in parts.size - 2 downTo 0) {
+                val seg = parts[idx]
+                if (seg.lowercase() !in GENERIC_PACKAGE_DIRS && !seg.startsWith("@")) {
+                    return seg
+                }
+            }
+        }
+        return base
+    }
+
+    private fun extractDisplayProcessName(cmdline: String): String {
+        val tokens = cmdline.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return "bash"
+
+        var idx = 0
+        val firstBase = tokens[0].trimStart('-').substringAfterLast('/')
+        if (firstBase.equals("env", ignoreCase = true)) {
+            idx = 1
+            while (idx < tokens.size) {
+                val tok = tokens[idx]
+                if (tok == "--") {
+                    idx += 1
+                    break
+                }
+                if (tok.startsWith("-") || tok.contains('=')) {
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+        }
+        if (idx >= tokens.size) return "env"
+
+        val cmdName = tokens[idx].trimStart('-').substringAfterLast('/').ifBlank { "bash" }
+        if (!isInterpreterBinary(cmdName)) return cmdName
+
+        var argIdx = idx + 1
+        while (argIdx < tokens.size) {
+            val tok = tokens[argIdx]
+            if (tok == "--") {
+                argIdx += 1
+                break
+            }
+            if (tok in INTERPRETER_INLINE_FLAGS) return cmdName
+            if (tok in INTERPRETER_VALUE_FLAGS) {
+                argIdx += 2
+                continue
+            }
+            if (tok.startsWith("-")) {
+                argIdx += 1
+                continue
+            }
+            return extractScriptDisplayName(tok, cmdName)
+        }
+        if (argIdx < tokens.size) {
+            return extractScriptDisplayName(tokens[argIdx], cmdName)
+        }
+        return cmdName
+    }
+
     fun parseForegroundInfo(line: String?): ForegroundInfo? {
         if (line == null || !line.startsWith("OK ")) return null
         val body = line.removePrefix("OK ")
@@ -107,9 +204,7 @@ object RootDaemonManager {
         if (tabIdx <= 0) return null
         val cwd = body.substring(0, tabIdx)
         val cmdline = body.substring(tabIdx + 1)
-        val firstToken = cmdline.trim().split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty()
-        val unprefixed = firstToken.trimStart('-')
-        val procName = unprefixed.substringAfterLast('/').ifBlank { "bash" }
+        val procName = extractDisplayProcessName(cmdline)
         return ForegroundInfo(cwd = cwd, cmdline = cmdline, processName = procName)
     }
 

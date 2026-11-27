@@ -55,7 +55,7 @@ class MainActivity : ComponentActivity(), SafHost {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(0xFF000000.toInt()),
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(0xFF0E0F12.toInt()),
         )
         super.onCreate(savedInstanceState)

@@ -24,29 +24,26 @@ class LockedUiSpecTest {
 
     @Test
     fun sessionTitleFormatter_followsPriorityWithoutNumericPrefix() {
-        val dynamicItem = SessionUiItem(
+        val runningItem = SessionUiItem(
             id = 3,
             cwd = "/root/MarkS",
             fgProcess = "vim",
             oscTitle = "root@ubuntu: ~/MarkS",
         )
-        val dynamicTitle = formatSessionDisplayTitle(dynamicItem)
-        assertEquals("~/MarkS — vim", dynamicTitle)
-        assertFalse(dynamicTitle.startsWith("#"))
-        assertFalse(dynamicTitle.startsWith("3"))
+        val runningTitle = formatSessionDisplayTitle(runningItem)
+        assertEquals("vim", runningTitle)
+        assertFalse(runningTitle.startsWith("#"))
+        assertFalse(runningTitle.startsWith("3"))
 
-        val oscItem = dynamicItem.copy(oscTitle = "htop")
-        assertEquals("htop", formatSessionDisplayTitle(oscItem))
-
-        val renamedItem = oscItem.copy(customName = "构建窗口")
+        val renamedItem = runningItem.copy(customName = "构建窗口")
         assertEquals("构建窗口", formatSessionDisplayTitle(renamedItem))
 
-        val hostPersistItem = SessionUiItem(
+        val idleItem = SessionUiItem(
             id = 4,
             cwd = "/data/data/com.marks.terminal/files/persist/root/MarkS",
             fgProcess = "bash",
         )
-        assertEquals("~/MarkS — bash", formatSessionDisplayTitle(hostPersistItem))
+        assertEquals("MarkS", formatSessionDisplayTitle(idleItem))
     }
 
     @Test

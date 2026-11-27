@@ -1,29 +1,22 @@
 package com.marks.terminal.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -36,58 +29,34 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.marks.terminal.state.TerminalAppState
 import com.marks.terminal.ui.terminal.GhosttyTerminalView
-import kotlinx.coroutines.launch
-import kotlin.math.min
-import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 /**
- * Pure zero-top-bar terminal Compose shell assembling real-time finger-following session drawer,
- * canvas, transient search bar, scroll-to-bottom FAB, selection popup, ExtraKeysBar, and sheets.
+ * Terminal Compose shell assembling top SessionTabBar, terminal canvas, transient search bar,
+ * scroll-to-bottom FAB, selection popup, ExtraKeysBar, and sheets.
  */
 @Composable
 fun TerminalScreen(
     state: TerminalAppState,
-    drawerOpen: Boolean,
-    onDrawerOpenChange: (Boolean) -> Unit,
+    drawerOpen: Boolean = false,
+    onDrawerOpenChange: (Boolean) -> Unit = {},
 ) {
-    val scope = rememberCoroutineScope()
-    val density = LocalDensity.current
-    val drawerAnim = remember { Animatable(if (drawerOpen) 1f else 0f) }
-
-    LaunchedEffect(drawerOpen) {
-        val target = if (drawerOpen) 1f else 0f
-        if (drawerOpen) state.refreshDrawerForegroundInfo()
-        if (drawerAnim.targetValue != target || (!drawerAnim.isRunning && drawerAnim.value != target)) {
-            drawerAnim.animateTo(target, spring(dampingRatio = 0.86f, stiffness = 480f))
-        }
-    }
-
-    fun setDrawerOpen(open: Boolean) {
-        if (open) state.refreshDrawerForegroundInfo()
-        onDrawerOpenChange(open)
-        val target = if (open) 1f else 0f
-        scope.launch {
-            if (drawerAnim.targetValue != target || (!drawerAnim.isRunning && drawerAnim.value != target)) {
-                drawerAnim.animateTo(target, spring(dampingRatio = 0.86f, stiffness = 480f))
-            }
-        }
-    }
-
     if (!state.isReady) {
         BootScreen(
             status = state.bootStatus,
@@ -97,38 +66,56 @@ fun TerminalScreen(
         return
     }
 
-    val drawerOpenOrDragging = drawerAnim.value > 0.01f
+    LaunchedEffect(state.activeSessionId, state.sessionItems.size) {
+        state.refreshDrawerForegroundInfo()
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, state.isReady) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                delay(2_000L)
+                state.refreshDrawerForegroundInfo()
+            }
+        }
+    }
+
     BackHandler(
-        enabled = drawerOpenOrDragging || state.showSettings || state.showContainerManage ||
+        enabled = state.showSettings || state.showContainerManage ||
             state.searchActive || state.selectionAnchor.hasSelection,
     ) {
         when {
             state.showContainerManage || state.showSettings -> state.closeOverlays()
-            drawerOpenOrDragging -> setDrawerOpen(false)
             state.searchActive -> state.closeSearch()
             state.selectionAnchor.hasSelection -> state.clearSelection()
         }
     }
 
-    var rootW by remember { mutableIntStateOf(with(density) { 394.dp.roundToPx() }) }
-    val drawerWidthPx = min(rootW * 0.74f, with(density) { 284.dp.toPx() }).coerceAtLeast(1f)
-
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF000000))
-            .onSizeChanged { rootW = it.width },
+            .background(MarksTheme.terminal),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.ime)),
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 var termW by remember { mutableIntStateOf(0) }
                 var termH by remember { mutableIntStateOf(0) }
 
-                Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                SessionTabBar(
+                    sessions = state.sessionItems,
+                    activeSessionId = state.activeSessionId,
+                    onSelectSession = { id -> state.selectSession(id) },
+                    onNewSession = { state.createSession() },
+                    onRenameSession = { id, name -> state.renameSession(id, name) },
+                    onKillSession = { id -> state.killSession(id) },
+                    onOpenSettings = { state.openSettings() },
+                )
+
+                Box(modifier = Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -136,17 +123,10 @@ fun TerminalScreen(
                             .onSizeChanged { termW = it.width; termH = it.height },
                     ) {
                         AndroidView(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier.fillMaxSize().clipToBounds(),
                             factory = { ctx ->
                                 GhosttyTerminalView(ctx).apply {
                                     setFontSizeSp(state.fontSizeSp)
-                                    onRequestOpenDrawer = { setDrawerOpen(true) }
-                                    onDrawerDragDelta = { dx ->
-                                        scope.launch { drawerAnim.snapTo((dx / drawerWidthPx).coerceIn(0f, 1f)) }
-                                    }
-                                    onDrawerDragFinished = { shouldOpen ->
-                                        setDrawerOpen(shouldOpen || drawerAnim.value > 0.28f)
-                                    }
                                     onFontSizeChanged = { sp -> state.updateFontSize(sp) }
                                     onStickyModifiersChanged = { c, a -> state.updateStickyModifiers(c, a) }
                                     onSelectionChanged = { anchor -> state.updateSelectionAnchor(anchor) }
@@ -266,50 +246,6 @@ fun TerminalScreen(
                 ) {
                     Text(msg, fontSize = 12.sp, color = Color(0xFFF1F5F9))
                 }
-            }
-        }
-
-        val closeDragState = rememberDraggableState { deltaPx ->
-            scope.launch { drawerAnim.snapTo((drawerAnim.value + deltaPx / drawerWidthPx).coerceIn(0f, 1f)) }
-        }
-
-        if (drawerAnim.value > 0.005f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.60f * drawerAnim.value))
-                    .draggable(
-                        state = closeDragState,
-                        orientation = Orientation.Horizontal,
-                        onDragStopped = { vel -> setDrawerOpen(drawerAnim.value > 0.65f && vel > -600f) },
-                    )
-                    .clickable(
-                        indication = null,
-                        interactionSource = remember { MutableInteractionSource() },
-                    ) { setDrawerOpen(false) },
-            )
-        }
-
-        if (drawerAnim.value > 0.001f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxHeight()
-                    .offset { IntOffset(((drawerAnim.value - 1f) * drawerWidthPx).roundToInt(), 0) }
-                    .draggable(
-                        state = closeDragState,
-                        orientation = Orientation.Horizontal,
-                        onDragStopped = { vel -> setDrawerOpen(drawerAnim.value > 0.65f && vel > -600f) },
-                    ),
-            ) {
-                SessionDrawerContent(
-                    sessions = state.sessionItems,
-                    activeSessionId = state.activeSessionId,
-                    onSelectSession = { id -> state.selectSession(id); setDrawerOpen(false) },
-                    onNewSession = { state.createSession(); setDrawerOpen(false) },
-                    onRenameSession = { id, name -> state.renameSession(id, name) },
-                    onKillSession = { id -> state.killSession(id) },
-                    onOpenSettings = { setDrawerOpen(false); state.openSettings() },
-                )
             }
         }
     }
