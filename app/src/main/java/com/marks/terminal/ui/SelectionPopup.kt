@@ -4,8 +4,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
@@ -13,21 +13,16 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -75,8 +70,8 @@ fun computeSelectionPopupLayout(
 }
 
 /**
- * Floating selection bar (复制 | 粘贴 | 更多 -> 全选 / 清屏 / 重置终端 / 搜索)
- * with seamless border caret, generous teardrop clearance, and automatic hide during drag.
+ * Floating selection bar (复制 | 粘贴 | 全选)
+ * styled with pure-black OLED surfaceOverlay, 0.5dp hairline border, and vector icons.
  */
 @Composable
 fun SelectionPopup(
@@ -86,17 +81,13 @@ fun SelectionPopup(
     onCopy: () -> Unit,
     onPaste: () -> Unit,
     onSelectAll: () -> Unit,
-    onClear: () -> Unit,
-    onResetTerminal: () -> Unit,
-    onSearch: () -> Unit,
     onCut: () -> Unit = {},
     onDelete: () -> Unit = {},
 ) {
     if (!anchor.hasSelection || anchor.isDragging || containerW <= 0 || containerH <= 0) return
 
     val density = LocalDensity.current
-    var showMore by remember(anchor.startX, anchor.startY) { mutableStateOf(false) }
-    var popupW by remember { mutableIntStateOf(with(density) { 190.dp.roundToPx() }) }
+    var popupW by remember { mutableIntStateOf(with(density) { 210.dp.roundToPx() }) }
     var popupH by remember { mutableIntStateOf(with(density) { 38.dp.roundToPx() }) }
 
     val layout = with(density) {
@@ -113,9 +104,10 @@ fun SelectionPopup(
         )
     }
 
-    val pillShape = RoundedCornerShape(11.dp)
-    val popBg = Color(0xFF1C1F27)
-    val popBorder = Color(0x24FFFFFF)
+    val colors = MarksTheme.colors
+    val pillShape = colors.shape
+    val popBg = colors.surfaceOverlay
+    val popBorder = colors.borderStrong
 
     Box(
         modifier = Modifier
@@ -131,27 +123,49 @@ fun SelectionPopup(
             Row(
                 modifier = Modifier
                     .height(38.dp)
-                    .shadow(14.dp, pillShape, clip = false)
                     .clip(pillShape)
                     .background(popBg)
-                    .border(1.dp, popBorder, pillShape)
+                    .border(0.5.dp, popBorder, pillShape)
                     .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                PopupActionButton("复制", primary = true) { showMore = false; onCopy() }
+                PopupActionButton(
+                    icon = MarksIconKind.Copy,
+                    label = "复制",
+                    primary = true,
+                ) { onCopy() }
+
                 if (anchor.canEditSelection) {
                     PopupDivider()
-                    PopupActionButton("剪切", primary = false) { showMore = false; onCut() }
+                    PopupActionButton(
+                        icon = MarksIconKind.Cut,
+                        label = "剪切",
+                        primary = false,
+                    ) { onCut() }
                     PopupDivider()
-                    PopupActionButton("删除", primary = false) { showMore = false; onDelete() }
+                    PopupActionButton(
+                        icon = MarksIconKind.Delete,
+                        label = "删除",
+                        primary = false,
+                    ) { onDelete() }
                 }
+
                 PopupDivider()
-                PopupActionButton("粘贴", primary = false) { showMore = false; onPaste() }
+                PopupActionButton(
+                    icon = MarksIconKind.Paste,
+                    label = "粘贴",
+                    primary = false,
+                ) { onPaste() }
+
                 PopupDivider()
-                PopupActionButton("更多", primary = false) { showMore = !showMore }
+                PopupActionButton(
+                    icon = MarksIconKind.SelectAll,
+                    label = "全选",
+                    primary = false,
+                ) { onSelectAll() }
             }
 
-            // Seamless pointer caret bridging over the 1dp pill border
+            // Seamless 0.5dp pointer caret bridging over the hairline border
             val arrowHalfW = with(density) { 5.5.dp.roundToPx() }
             val arrowYOffset = if (layout.placeBelow) with(density) { (-5).dp.roundToPx() } else popupH - with(density) { 1.dp.roundToPx() }
             Canvas(
@@ -174,7 +188,7 @@ fun SelectionPopup(
                     close()
                 }
                 drawPath(fillPath, popBg)
-                val stroke = Stroke(width = 1.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                val stroke = Stroke(width = 0.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 val edgePath = Path().apply {
                     if (layout.placeBelow) {
                         moveTo(0f, h)
@@ -188,51 +202,41 @@ fun SelectionPopup(
                 }
                 drawPath(edgePath, popBorder, style = stroke)
                 val seamY = if (layout.placeBelow) h else 0f
-                drawLine(popBg, Offset(1.dp.toPx(), seamY), Offset(w - 1.dp.toPx(), seamY), strokeWidth = 1.6.dp.toPx())
-            }
-        }
-
-        if (showMore) {
-            var moreMenuH by remember { mutableIntStateOf(with(density) { 144.dp.roundToPx() }) }
-            val gapPx = with(density) { 6.dp.roundToPx() }
-            val openBelowY = layout.y.roundToInt() + popupH + gapPx
-            val menuY = if (openBelowY + moreMenuH > containerH) -(moreMenuH + gapPx) else popupH + gapPx
-            val menuX = max(0, popupW - with(density) { 114.dp.roundToPx() })
-            Column(
-                modifier = Modifier
-                    .offset { IntOffset(menuX, menuY) }
-                    .onSizeChanged { moreMenuH = it.height }
-                    .widthIn(min = 114.dp)
-                    .shadow(16.dp, pillShape, clip = false)
-                    .clip(pillShape)
-                    .background(popBg)
-                    .border(1.dp, popBorder, pillShape)
-                    .padding(4.dp),
-            ) {
-                MoreItem("全选") { showMore = false; onSelectAll() }
-                MoreItem("清屏") { showMore = false; onClear() }
-                MoreItem("重置终端") { showMore = false; onResetTerminal() }
-                MoreItem("搜索") { showMore = false; onSearch() }
+                drawLine(popBg, Offset(0.5.dp.toPx(), seamY), Offset(w - 0.5.dp.toPx(), seamY), strokeWidth = 1.2.dp.toPx())
             }
         }
     }
 }
 
 @Composable
-private fun PopupActionButton(label: String, primary: Boolean, onClick: () -> Unit) {
-    Box(
-        contentAlignment = Alignment.Center,
+private fun PopupActionButton(
+    icon: MarksIconKind?,
+    label: String,
+    primary: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MarksTheme.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = Modifier
             .height(30.dp)
-            .clip(RoundedCornerShape(7.dp))
+            .clip(colors.shape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 13.dp),
+            .padding(horizontal = 8.dp),
     ) {
+        if (icon != null) {
+            MarksVectorIcon(
+                kind = icon,
+                tint = if (primary) colors.accent else colors.icon,
+                size = 13.dp,
+            )
+        }
         Text(
             text = label,
-            fontSize = 12.5.sp,
+            fontSize = 12.sp,
             fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (primary) Color.White else Color(0xFFE2E8F0),
+            color = if (primary) colors.text else colors.keyLabel,
             maxLines = 1,
         )
     }
@@ -242,23 +246,8 @@ private fun PopupActionButton(label: String, primary: Boolean, onClick: () -> Un
 private fun PopupDivider() {
     Box(
         modifier = Modifier
-            .width(1.dp)
+            .width(0.5.dp)
             .fillMaxHeight(0.36f)
-            .background(Color(0x20FFFFFF)),
+            .background(MarksTheme.colors.borderStrong),
     )
-}
-
-@Composable
-private fun MoreItem(label: String, onClick: () -> Unit) {
-    Box(
-        contentAlignment = Alignment.CenterStart,
-        modifier = Modifier
-            .height(34.dp)
-            .widthIn(min = 106.dp)
-            .clip(RoundedCornerShape(7.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp),
-    ) {
-        Text(label, fontSize = 12.5.sp, color = Color(0xFFE2E8F0))
-    }
 }

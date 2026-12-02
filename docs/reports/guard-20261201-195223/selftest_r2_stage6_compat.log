@@ -1,0 +1,41 @@
+=== STAGE6_COMPAT_START ===
+OS=Ubuntu 26.04.1 LTS
+UNAME=6.6.118-android15-8-gc44b714366cc-abogki519650608-4k aarch64
+LOCALE=LANG=C.UTF-8 LC_ALL=C.UTF-8 
+BASH=GNU bash, version 5.3.9(1)-release (aarch64-unknown-linux-gnu)
+APT=apt 3.2.1 (arm64)
+DPKG=Debian 'dpkg' package management program version 1.23.7 (arm64).
+USR_LOCAL_BIN_COUNT=57
+BRIDGE_VER=marks-bridge proto=2
+TOOL python3=INSTALLED(Python 3.14.4 )
+TOOL pip3=NOT_PREINSTALLED
+TOOL uv=INSTALLED(uv: binary not found )
+TOOL node=NOT_PREINSTALLED
+TOOL npm=NOT_PREINSTALLED
+TOOL gcc=NOT_PREINSTALLED
+TOOL g++=NOT_PREINSTALLED
+TOOL clang=NOT_PREINSTALLED
+TOOL cmake=NOT_PREINSTALLED
+TOOL make=NOT_PREINSTALLED
+TOOL rustc=NOT_PREINSTALLED
+TOOL cargo=NOT_PREINSTALLED
+TOOL java=NOT_PREINSTALLED
+TOOL git=NOT_PREINSTALLED
+TOOL ssh=INSTALLED(unknown option -- - )
+TOOL ssh-keygen=INSTALLED(unknown option -- - )
+TOOL tmux=NOT_PREINSTALLED
+TOOL vim=INSTALLED(VIM - Vi IMproved 9.1 (2024 Jan 02, compiled Oct 13 2026 12:47:02) )
+TOOL less=INSTALLED(less 668 (GNU regular expressions) )
+TOOL man=NOT_PREINSTALLED
+TOOL curl=INSTALLED(curl 8.18.0 (aarch64-unknown-linux-gnu) libcurl/8.18.0 OpenSSL/3.5.5 zlib/1.3.1 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.2 libssh2/1.11.1 nghttp2/1.68.0 librtmp/2.3 mit-krb5/1.22.1 OpenLDAP/2.6.10 )
+TOOL tar=INSTALLED(tar (GNU tar) 1.35 )
+[38;2;91;168;255mTRUECOLOR_中文_🚀[0m
+BURST_LINES=10000
+DOCTOR_STATUS=marks-doctor (HEALTHY):
+DEV_INFO={"androidVersion":"16","sdkInt":36,"model":"25060RK16C","abi":"arm64-v8a","freeStorageBytes":75717541888,"batteryPct":49,"charging":false,"networkType":"cellular","connected":true}
+
+RES_SESSIONS=1/16
+RES_VT_RESIDENT_BYTES=1589248 RES_VT_COMPRESSED_BYTES=0
+RES_PTY_RING_BYTES=8388608 RES_FREE_DISK_MIB=72209
+RES_WARNINGS=[]
+STAGE6_COMPAT=PASS

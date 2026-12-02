@@ -17,6 +17,7 @@ data class HealthProbeReport(
     val zombieCount: Int,
     val resource: ResourceSnapshot,
     val recentAudit: List<String>,
+    val logsSummary: String = "",
 )
 
 /**
@@ -107,6 +108,7 @@ object TerminalHealthMonitor {
             zombieCount = zombieCount,
             resource = res,
             recentAudit = auditCandidates,
+            logsSummary = MarksDiagnostics.buildLogsSummary(File(context.filesDir, "logs")).toDoctorLine(),
         )
         return report to formatDoctorReport(
             report = report,
@@ -128,6 +130,9 @@ object TerminalHealthMonitor {
             appendLine("  free_disk_mib=${report.resource.freeDiskBytes / (1024L * 1024L)} pty_ring_mib=${report.resource.estimatedPtyRingBytes / (1024L * 1024L)}")
             appendLine("  vibrate=$vibrateEnabled max_sessions=${report.resource.maxSessions}")
             appendLine("  proxy=${rawProxyStatus.replace('\n', ' ')}")
+            if (report.logsSummary.isNotBlank()) {
+                appendLine("  logs=${report.logsSummary}")
+            }
             if (report.resource.warnings.isNotEmpty()) {
                 appendLine("  warnings=${report.resource.warnings.joinToString("; ")}")
             }

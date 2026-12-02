@@ -8,7 +8,6 @@ import com.marks.terminal.ui.terminal.ImeInputTranslator
 import com.marks.terminal.ui.terminal.PtySyncTracker
 import com.marks.terminal.ui.terminal.TerminalCanvasRenderer
 import com.marks.terminal.ui.terminal.TerminalPromptInputEditor
-import com.marks.terminal.ui.terminal.TerminalUrlDetector
 import com.marks.terminal.ui.terminal.computeTextAfterCursor
 import com.marks.terminal.ui.terminal.computeTextBeforeCursor
 import com.marks.terminal.ui.terminal.stepSelectionFocusByKeyCode
@@ -56,19 +55,6 @@ class TerminalViewInputTest {
         assertEquals(listOf(Triple('c'.code, GhosttyNative.MOD_CTRL, "c")), keyPoints)
         assertTrue(consumedCalled)
         assertFalse(translator.stickyCtrl)
-    }
-
-    @Test
-    fun urlDetector_extractsCleanHttpAndHttpsUrls() {
-        assertEquals(
-            "http://127.0.0.1:8080/callback?code=abc",
-            TerminalUrlDetector.findFirstUrl("Open http://127.0.0.1:8080/callback?code=abc)."),
-        )
-        assertEquals(
-            "https://claude.ai/oauth/authorize",
-            TerminalUrlDetector.findFirstUrl("Visit https://claude.ai/oauth/authorize,"),
-        )
-        assertEquals(null, TerminalUrlDetector.findFirstUrl("no links here"))
     }
 
     @Test
@@ -890,5 +876,147 @@ class TerminalViewInputTest {
         }
         assertFalse(failOk)
         assertEquals(3, failCalls)
+    }
+
+    @Test
+    fun liveExpandRowsDuringIme_tracksVerticalGrowthWithoutCorruptingAltOrScroll() {
+        assertEquals(
+            36,
+            GhosttyTerminalView.computeLiveExpandRowsDuringIme(
+                currentCols = 60,
+                currentRows = 24,
+                viewWidth = 1200,
+                viewHeight = 1800,
+                cellWidth = 20f,
+                cellHeight = 50f,
+                isAltScreen = false,
+                isScrolledOffBottom = false,
+                hasSelection = false,
+            ),
+        )
+        assertEquals(
+            null,
+            GhosttyTerminalView.computeLiveExpandRowsDuringIme(
+                currentCols = 60,
+                currentRows = 24,
+                viewWidth = 1200,
+                viewHeight = 900,
+                cellWidth = 20f,
+                cellHeight = 50f,
+                isAltScreen = false,
+                isScrolledOffBottom = false,
+                hasSelection = false,
+            ),
+        )
+        assertEquals(
+            null,
+            GhosttyTerminalView.computeLiveExpandRowsDuringIme(
+                currentCols = 60,
+                currentRows = 24,
+                viewWidth = 1000,
+                viewHeight = 1800,
+                cellWidth = 20f,
+                cellHeight = 50f,
+                isAltScreen = false,
+                isScrolledOffBottom = false,
+                hasSelection = false,
+            ),
+        )
+        assertEquals(
+            null,
+            GhosttyTerminalView.computeLiveExpandRowsDuringIme(
+                currentCols = 60,
+                currentRows = 24,
+                viewWidth = 1200,
+                viewHeight = 1800,
+                cellWidth = 20f,
+                cellHeight = 50f,
+                isAltScreen = true,
+                isScrolledOffBottom = false,
+                hasSelection = false,
+            ),
+        )
+        assertEquals(
+            null,
+            GhosttyTerminalView.computeLiveExpandRowsDuringIme(
+                currentCols = 60,
+                currentRows = 24,
+                viewWidth = 1200,
+                viewHeight = 1800,
+                cellWidth = 20f,
+                cellHeight = 50f,
+                isAltScreen = false,
+                isScrolledOffBottom = true,
+                hasSelection = false,
+            ),
+        )
+        assertEquals(
+            null,
+            GhosttyTerminalView.computeLiveExpandRowsDuringIme(
+                currentCols = 60,
+                currentRows = 24,
+                viewWidth = 1200,
+                viewHeight = 1800,
+                cellWidth = 20f,
+                cellHeight = 50f,
+                isAltScreen = false,
+                isScrolledOffBottom = false,
+                hasSelection = true,
+            ),
+        )
+    }
+
+    @Test
+    fun directionalImeSelection_clampedDirectionalRangeClampsBoundsAndPreservesBackwardOrder() {
+        val sel = DirectionalImeSelection()
+        assertEquals(4 to 10, sel.set(10, 4, 12))
+        assertEquals(10 to 4, sel.clampedDirectionalRange(12))
+        assertEquals(6 to 4, sel.clampedDirectionalRange(6))
+        assertNull(sel.clampedDirectionalRange(3))
+        assertNull(sel.clampedDirectionalRange(0))
+    }
+
+    @Test
+    fun promptInputEditor_partialTailDeleteAndCursorMoveUseCsiInsteadOfCtrlAEWhileKeepingFullLineDelete() {
+        val cols = 40
+        val rows = 3
+        val buf = TerminalSnapshot.allocateDirect(cols = cols, rows = rows)
+        buf.putInt(0, cols)
+        buf.putInt(4, rows)
+        buf.putInt(20, 21) // cursor inside "abcd" at 'd' (prompt "root@localhost:~# " = 18, "abc" = 3)
+        buf.putInt(24, 0)
+        buf.putInt(36, rows)
+        buf.putInt(44, rows)
+        val text = "root@localhost:~# abcd"
+        val rowOff = TerminalSnapshot.HEADER_BYTES
+        for (c in text.indices) {
+            val cellOff = rowOff + 4 + c * TerminalSnapshot.CELL_BYTES
+            buf.putInt(cellOff, text[c].code)
+        }
+        val line = TerminalPromptInputEditor.extract(TerminalSnapshot(buf))!!
+        assertEquals("abcd", line.text)
+        assertEquals(3, line.cursorOffset)
+
+        // Partial tail delete (2..4 while cursor at 3): move right 1x ESC[C + 2x 0x7F (NO Ctrl+E 0x05)
+        val partialTail = TerminalPromptInputEditor.buildDeleteSelectionBytes(line, 2, 4)
+        assertArrayEquals(
+            byteArrayOf(0x1B, '['.code.toByte(), 'C'.code.toByte(), 0x7F, 0x7F),
+            partialTail,
+        )
+        assertFalse(partialTail.contains(0x05.toByte()))
+
+        // Move to start (0) and end (4) must use CSI D/C (NO 0x01 or 0x05)
+        val moveHome = TerminalPromptInputEditor.buildMoveCursorBytes(line, 0)
+        assertEquals(3 * 3, moveHome.size)
+        assertFalse(moveHome.contains(0x01.toByte()))
+        val moveEnd = TerminalPromptInputEditor.buildMoveCursorBytes(line, 4)
+        assertArrayEquals(byteArrayOf(0x1B, '['.code.toByte(), 'C'.code.toByte()), moveEnd)
+        assertFalse(moveEnd.contains(0x05.toByte()))
+
+        // Full-line delete preserves Ctrl+E + Ctrl+U (0x05, 0x15)
+        assertArrayEquals(
+            byteArrayOf(0x05, 0x15),
+            TerminalPromptInputEditor.buildDeleteSelectionBytes(line, 0, line.text.length),
+        )
     }
 }

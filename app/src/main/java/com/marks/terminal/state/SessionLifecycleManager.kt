@@ -76,7 +76,6 @@ interface DaemonSessionBackend {
     suspend fun createSession(cols: Int, rows: Int, title: String): NewSessionResult
     suspend fun queryForegroundInfo(id: Int): ForegroundInfo?
     suspend fun killSession(id: Int)
-    suspend fun resizeSession(id: Int, cols: Int, rows: Int, widthPx: Int, heightPx: Int)
 }
 
 class RootdDaemonSessionBackend(private val sockPath: String) : DaemonSessionBackend {
@@ -86,9 +85,6 @@ class RootdDaemonSessionBackend(private val sockPath: String) : DaemonSessionBac
 
     override suspend fun queryForegroundInfo(id: Int): ForegroundInfo? = RootDaemonManager.queryForegroundInfo(sockPath, id)
     override suspend fun killSession(id: Int) { RootDaemonManager.killSession(sockPath, id) }
-    override suspend fun resizeSession(id: Int, cols: Int, rows: Int, widthPx: Int, heightPx: Int) {
-        RootDaemonManager.resizeSession(sockPath, id, cols, rows, widthPx, heightPx)
-    }
 }
 
 /**
@@ -124,9 +120,7 @@ class SessionLifecycleManager(
         val rec = records[id]?.takeIf { it.state != SessionState.DISPOSED } ?: return false
         activeSessionId = id
         if (rec.uuid.isNotBlank()) {
-            metaStore.setLastActiveUuid(rec.uuid)
-            val prev = metaStore.get(rec.uuid) ?: SessionMeta(uuid = rec.uuid)
-            metaStore.put(prev.copy(lastActiveAtMs = clockMs()))
+            metaStore.markActive(rec.uuid, clockMs())
         }
         return true
     }
@@ -272,18 +266,32 @@ class SessionLifecycleManager(
 
     suspend fun killSession(id: Int): SessionLifecycleEvent =
         sessionMutex.withLock {
-            val uuid = synchronized(this) {
+            val pending = synchronized(this) {
                 val visible = snapshotRecords()
                 val target = records[id]
                 val aliveCount = visible.count { it.isAlive }
                 if (visible.size <= 1 || (target?.isAlive == true && aliveCount <= 1)) {
                     null
                 } else {
-                    target?.let { records[id] = it.copy(state = SessionState.CLOSING) }
-                    target?.uuid.orEmpty()
+                    val prevState = target?.state
+                    if (target != null) {
+                        records[id] = target.copy(state = SessionState.CLOSING)
+                    }
+                    prevState to target?.uuid.orEmpty()
                 }
             } ?: return@withLock SessionLifecycleEvent.LastSessionProtected(id)
-            backend.killSession(id)
+            val (prevState, uuid) = pending
+            try {
+                backend.killSession(id)
+            } catch (t: Throwable) {
+                synchronized(this) {
+                    val cur = records[id]
+                    if (cur != null && cur.state == SessionState.CLOSING && prevState != null) {
+                        records[id] = cur.copy(state = prevState)
+                    }
+                }
+                throw t
+            }
             synchronized(this) {
                 records.remove(id)
                 if (uuid.isNotBlank()) metaStore.remove(uuid)

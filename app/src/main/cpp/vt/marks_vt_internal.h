@@ -50,10 +50,6 @@ typedef struct {
     GhosttySelectionGestureEvent sel_drag;
     GhosttySelectionGestureEvent sel_release;
     GhosttySelectionGestureEvent sel_deep_press;
-    GhosttySearch search;
-    char *search_needle;
-    size_t search_needle_len;
-    bool search_case_sensitive;
 
     pthread_mutex_t lock;
     pthread_mutex_t write_lock;
@@ -62,6 +58,17 @@ typedef struct {
     uint16_t rows;
     uint32_t cell_w;
     uint32_t cell_h;
+
+    // Terminal color scheme (foreground/background/cursor + full 256-color palette).
+    // When has_theme is false the compiled-in defaults are used. Re-applied by
+    // vt_configure_terminal() after snapshot restore swaps in a new terminal.
+    bool has_theme;
+    GhosttyColorRgb theme_fg;
+    GhosttyColorRgb theme_bg;
+    GhosttyColorRgb theme_cursor;
+    GhosttyColorRgb theme_palette[256];
+    bool has_cursor_style;
+    GhosttyCursorStyle theme_cursor_style;
 
     int sock_fd;
     pthread_t reader_thread;
@@ -74,6 +81,23 @@ typedef struct {
     _Atomic uint64_t hold_start_ns;
     _Atomic bool frame_dirty_notified;
     bool has_packed_snapshot;
+
+    _Atomic uint64_t io_rx_bytes;
+    _Atomic uint64_t io_tx_bytes;
+    _Atomic uint64_t io_rx_chunks;
+    _Atomic uint64_t io_tx_chunks;
+    _Atomic uint64_t io_read_errors;
+    _Atomic uint64_t io_write_errors;
+    _Atomic uint64_t io_slow_writes;
+    _Atomic uint64_t io_max_write_us;
+    _Atomic int io_last_errno;
+
+    pthread_mutex_t io_log_lock;
+    _Atomic bool io_log_enabled;
+    int io_log_fd;
+    char io_log_path[512];
+    uint64_t io_log_written;
+    uint64_t io_log_max_bytes;
 
     JavaVM *jvm;
     jobject listener_ref;
@@ -100,8 +124,15 @@ uint8_t *vt_jstring_to_utf8(JNIEnv *env, jstring jstr, size_t *out_len);
 void vt_notify_frame_dirty(marks_vt_session_t *s);
 void vt_mark_socket_closed_and_notify(marks_vt_session_t *s, JNIEnv *existing_env);
 void vt_configure_terminal(marks_vt_session_t *s);
+void vt_apply_colors(marks_vt_session_t *s);
 
 // Callbacks registration (marks_vt_callbacks.c)
 void vt_register_callbacks(marks_vt_session_t *s);
+
+// PTY I/O stats & toggleable raw logger (marks_vt_iolog.c)
+void vt_iolog_init(marks_vt_session_t *s);
+void vt_iolog_destroy(marks_vt_session_t *s);
+void vt_iolog_record(marks_vt_session_t *s, bool is_tx, const uint8_t *data, size_t len);
+int vt_write_session(marks_vt_session_t *s, const uint8_t *data, size_t len);
 
 #endif // MARKS_VT_INTERNAL_H

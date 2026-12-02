@@ -29,14 +29,26 @@ enum class SelectionHandleHit {
     END,
 }
 
-object TerminalUrlDetector {
-    private val urlRegex = Regex("""https?://[^\s<>"{}|\\^`\[\]]+""")
+internal interface SelectionSessionOps {
+    fun selectWordAt(col: Int, row: Int): Boolean
+    fun moveSelectionHandle(moveStart: Boolean, col: Int, row: Int): Int
+    fun selectionGesture(eventType: Int, col: Int, row: Int, xPx: Float, yPx: Float, screenH: Int): Boolean
+}
 
-    fun findFirstUrl(text: String?): String? {
-        if (text.isNullOrBlank()) return null
-        val m = urlRegex.find(text) ?: return null
-        return m.value.trimEnd('.', ',', ';', ')', ']')
-    }
+private class GhosttySelectionSessionOps(
+    private val session: GhosttySession,
+) : SelectionSessionOps {
+    override fun selectWordAt(col: Int, row: Int): Boolean = session.selectWordAt(col, row)
+    override fun moveSelectionHandle(moveStart: Boolean, col: Int, row: Int): Int =
+        session.moveSelectionHandle(moveStart, col, row)
+    override fun selectionGesture(
+        eventType: Int,
+        col: Int,
+        row: Int,
+        xPx: Float,
+        yPx: Float,
+        screenH: Int,
+    ): Boolean = session.selectionGesture(eventType, col, row, xPx, yPx, screenH)
 }
 
 /**
@@ -54,6 +66,8 @@ class TerminalSelectionController(
 
     var debugPreviewAnchor: SelectionAnchorRect? = null
         private set
+
+    private var gestureInProgress: Boolean = false
 
     val isActive: Boolean
         get() = anchor.hasSelection || debugPreviewAnchor != null
@@ -102,10 +116,29 @@ class TerminalSelectionController(
         yPx: Float,
         viewH: Int,
         snapshot: TerminalSnapshot? = null,
+    ): Boolean = startLongPressOps(
+        ops = session?.let(::GhosttySelectionSessionOps),
+        col = col,
+        row = row,
+        xPx = xPx,
+        yPx = yPx,
+        viewH = viewH,
+        snapshot = snapshot,
+    )
+
+    internal fun startLongPressOps(
+        ops: SelectionSessionOps?,
+        col: Int,
+        row: Int,
+        xPx: Float,
+        yPx: Float,
+        viewH: Int,
+        snapshot: TerminalSnapshot? = null,
     ): Boolean {
-        val s = session ?: return false
+        val target = ops ?: return false
         debugPreviewAnchor = null
         activeHandle = SelectionHandleHit.NONE
+        gestureInProgress = false
         var effCol = col
         var effRow = row
         if (snapshot != null && !snapshot.isAltScreen && !snapshot.isScrolledOffBottom) {
@@ -118,11 +151,16 @@ class TerminalSelectionController(
                 effRow = cy
             }
         }
-        if (s.selectWordAt(effCol, effRow)) return true
-        val ok = s.selectionGesture(GhosttyNative.SEL_PRESS, effCol, effRow, xPx, yPx, viewH) ||
-            s.selectionGesture(GhosttyNative.SEL_DEEP_PRESS, effCol, effRow, xPx, yPx, viewH)
-        s.selectionGesture(GhosttyNative.SEL_DEEP_PRESS, effCol, effRow, xPx, yPx, viewH)
-        return ok
+        if (target.selectWordAt(effCol, effRow)) {
+            gestureInProgress = false
+            return true
+        }
+        val started = target.selectionGesture(GhosttyNative.SEL_PRESS, effCol, effRow, xPx, yPx, viewH) ||
+            target.selectionGesture(GhosttyNative.SEL_DEEP_PRESS, effCol, effRow, xPx, yPx, viewH)
+        if (started) {
+            gestureInProgress = true
+        }
+        return started
     }
 
     fun beginHandleDrag(hit: SelectionHandleHit) {
@@ -141,12 +179,30 @@ class TerminalSelectionController(
         yPx: Float,
         viewH: Int,
         snapshot: TerminalSnapshot? = null,
+    ) = updateDragOps(
+        ops = session?.let(::GhosttySelectionSessionOps),
+        col = col,
+        row = row,
+        xPx = xPx,
+        yPx = yPx,
+        viewH = viewH,
+        snapshot = snapshot,
+    )
+
+    internal fun updateDragOps(
+        ops: SelectionSessionOps?,
+        col: Int,
+        row: Int,
+        xPx: Float,
+        yPx: Float,
+        viewH: Int,
+        snapshot: TerminalSnapshot? = null,
     ) {
         if (activeHandle == SelectionHandleHit.NONE) {
             activeHandle = SelectionHandleHit.END
         }
         val preview = debugPreviewAnchor
-        if (preview != null || session == null) {
+        if (preview != null || ops == null) {
             updateLocalPreviewDrag(col, row)
             return
         }
@@ -156,10 +212,13 @@ class TerminalSelectionController(
             row
         }
         val moveStart = activeHandle == SelectionHandleHit.START
-        when (session.moveSelectionHandle(moveStart, col, effRow)) {
+        when (ops.moveSelectionHandle(moveStart, col, effRow)) {
             1 -> activeHandle = SelectionHandleHit.START
             2 -> activeHandle = SelectionHandleHit.END
-            else -> session.selectionGesture(GhosttyNative.SEL_DRAG, col, effRow, xPx, yPx, viewH)
+            else -> {
+                gestureInProgress = true
+                ops.selectionGesture(GhosttyNative.SEL_DRAG, col, effRow, xPx, yPx, viewH)
+            }
         }
         if (!anchor.isDragging || anchor.activeHandle != activeHandle) {
             anchor = anchor.copy(isDragging = true, activeHandle = activeHandle)
@@ -212,9 +271,23 @@ class TerminalSelectionController(
         xPx: Float,
         yPx: Float,
         viewH: Int,
+    ) = endDragOps(session?.let(::GhosttySelectionSessionOps), col, row, xPx, yPx, viewH)
+
+    internal fun endDragOps(
+        ops: SelectionSessionOps?,
+        col: Int,
+        row: Int,
+        xPx: Float,
+        yPx: Float,
+        viewH: Int,
     ) {
+        val shouldReleaseGesture = gestureInProgress
+        gestureInProgress = false
         val wasDragging = anchor.isDragging || activeHandle != SelectionHandleHit.NONE
         activeHandle = SelectionHandleHit.NONE
+        if (shouldReleaseGesture && debugPreviewAnchor == null) {
+            ops?.selectionGesture(GhosttyNative.SEL_RELEASE, col, row, xPx, yPx, viewH)
+        }
         if (wasDragging) {
             val updated = anchor.copy(isDragging = false, activeHandle = SelectionHandleHit.NONE)
             if (debugPreviewAnchor != null) debugPreviewAnchor = updated
@@ -298,6 +371,7 @@ class TerminalSelectionController(
     fun clear(session: GhosttySession?) {
         debugPreviewAnchor = null
         activeHandle = SelectionHandleHit.NONE
+        gestureInProgress = false
         session?.clearSelection()
         if (anchor.hasSelection || anchor.isDragging) {
             anchor = SelectionAnchorRect()

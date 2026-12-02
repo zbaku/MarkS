@@ -1,0 +1,155 @@
+======================================================================
+### stage4_drill: debug_action=stage4_drill
+am_start_rc=0 ['Starting: Intent { cmp=com.marks.terminal/.MainActivity (has extras) }']
+[OK 2.5s] marker STAGE4_DRILL=
+=== STAGE4_DRILL_START ===
+ROOTD_PID=9483
+ASU_ID=uid=0(root) gid=0(root) groups=0(root),1007(log),1015(sdcard_rw),1023(media_rw),1028(sdcard_r),3001(net_bt_admin),3002(net_bt),3003(inet),3004(net_raw),9997(everybody) context=u:r:magisk:s0
+ASU_FALSE_RC=1
+ASU_PWD=/storage/emulated/0
+LOGCAT_ORPHANS=0
+
+CLIP_TEXT=hello-中文-42
+CLIP_PNG_HEAD=89504e47
+notified id=42notified id=42notified id=42notified id=42notified id=42notified id=42MEDIA_SCAN=/storage/emulated/0/Claude/03-代码项目/MarkS/.tmp_stage4_drill.log -> content://media/external_primary/file/106661
+NOTIFY_RES=notified id=42
+FILE_COPY=copied 13 bytes
+FILE_INFO=name=.tmp_s4_src.txt size=13 mime=text/plain path=/storage/emulated/0/.tmp_s4_src.txt
+PRIV_BLOCK_RC=1
+DEV_INFO={    "androidVersion": "16",    "sdkInt": 36,    "model": "25060RK16C",    "abi": "arm64-v8a",    "freeStorageBytes": 73569320960,    "batteryPct": 92,    "charging": false,    "networkType": "cellular",    "connected": true}
+NET_DIAG_OK=1
+VIBRATE_STATUS=vibrate=enabled
+PROXY_STATUS=scope=persistent HTTP_PROXY=http://***@127.0.0.1:8888 HTTPS_PROXY=http://***@127.0.0.1:8888 ALL_PROXY=http://***@127.0.0.1:8888 NO_PROXY=localhost,127.0.0.1,::1
+RESOLV_HEAD=options timeout:1 attempts:2|nameserver 58.22.96.66|nameserver 218.104.128.106|
+DOCTOR_OK=1
+
+PNG_FALLBACK=/tmp/marks-shared/clip-999888.png
+STAGE4_DRILL=FAIL
+======================================================================
+### stage4_cleanup: debug_action=stage4_cleanup
+am_start_rc=0 ['Starting: Intent { cmp=com.marks.terminal/.MainActivity (has extras) }']
+[OK 0.0s] marker STAGE4_CLEANUP=DONE
+=== STAGE4_CLEANUP=DONE ===
+======================================================================
+### logs_drill: debug_action=logs_drill
+am_start_rc=0 ['Starting: Intent { cmp=com.marks.terminal/.MainActivity (has extras) }']
+[OK 1.0s] marker LOGS_DRILL=
+=== LOGS_DRILL_START ===
+BRIDGE_READY=true PRIMARY_ID=1
+APP_HAS_DRILL=true IO_HAS_DRILL=true REDACTED_SECRETS=true
+IO_ON=pty_raw_io=on PTY_CAPTURED=true PTY_SIZE=4951
+STATUS_OK=true TAIL_OK=true DOCTOR_OK=true OFF_OK=true
+PTY_AFTER_CLEAR=0 CRASH_COUNT=0 STALL_COUNT=0
+--- STATUS ---
+logs_dir=/data/user/0/com.marks.terminal/files/logs
+raw_pty_recording=on
+crash_count=0 stall_count=0
+file app.log size=10993B
+file io.log size=162839B
+file pty-io-s1.log size=5202B
+file pty-io-s10.log size=3608B
+file pty-io-s11.log size=3726B
+file pty-io-s12.log size=3816B
+file pty-io-s13.log size=3791B
+file pty-io-s2.log size=1731019B
+file pty-io-s2.log.1 size=2095047B
+file pty-io-s3.log size=279B
+file pty-io-s4.log size=302B
+file pty-io-s5.log size=19402B
+file pty-io-s6.log size=3517B
+file pty-io-s7.log size=3659B
+file pty-io-s8.log size=3659B
+file pty-io-s9.log size=6557B
+file security-audit.log size=4057B
+pty_session s1 rx=1929 tx=55 err=0 slow=0 max_write_us=246 errno=0
+--- DOCTOR_LOGS ---
+  logs=crash=0 stall=0 app=10993B io=162914B audit=4057B pty_raw=on(3883584B) pty_rx=1929B pty_tx=55B pty_err=0 pty_slow=0 dropped=0
+LOGS_DRILL=PASS
+======================================================================
+### stage3_drill: debug_action=stage3_drill
+am_start_rc=0 ['Starting: Intent { cmp=com.marks.terminal/.MainActivity (has extras) }']
+[OK 2.0s] marker STAGE3_DRILL=
+=== STAGE3_DRILL_START ===
+DRILL_FOUND_GEN=true
+MEM_BEFORE=3575808 MEM_AFTER=3575808 COMPRESS=UNDER_BUDGET
+SNAP_BYTES=2341906 SNAP_SAVED=true SNAP_RESTORE_MATCH=1
+ROOTD_PID=9483 ALIVE_SESSIONS=3 SAVED_SNAPS=3
+PS_BEFORE:
+15642 15613 15642 15613 sleep 300
+15646     1 15646 15646 sleep 301
+
+STAGE3_DRILL=PASS
+ROOTD_SHUTDOWN_AFTER_DRILL=true
+======================================================================
+### force-stop then stage3_verify_reattach
+force_stop_rc=0
+======================================================================
+### stage3_verify_reattach: debug_action=stage3_verify_reattach
+am_start_rc=0 ['Starting: Intent { cmp=com.marks.terminal/.MainActivity (has extras) }']
+[OK 1.0s] marker STAGE3_VERIFY=
+=== STAGE3_VERIFY_REATTACH ===
+ROOTD_PID_BEFORE=9483 ROOTD_PID_AFTER=15739 ROOTD_NEW_PID=true
+REATTACHED_SESSIONS=3 PIDS_PRESERVED=true RENAME_PRESERVED=true
+PS_REATTACH:
+15642 15613 15642 15613 sleep 300
+15646     1 15646 15646 sleep 301
+
+PS_AFTER_KILL_SETSID:
+15642 15613 15642 15613 sleep 300
+
+KILL_EVENT=SessionKilled SETS_GONE_300_ALIVE=true REMAINING=2
+STAGE3_VERIFY=PASS
+======================================================================
+### stage3_cleanup: debug_action=stage3_cleanup
+am_start_rc=0 ['Starting: Intent { cmp=com.marks.terminal/.MainActivity (has extras) }']
+[OK 0.5s] marker STAGE3_CLEANUP=DONE
+=== STAGE3_CLEANUP=DONE ===
+======================================================================
+### stage6_compat: debug_action=stage6_compat
+am_start_rc=0 ['Starting: Intent { cmp=com.marks.terminal/.MainActivity (has extras) }']
+[OK 0.5s] marker STAGE6_COMPAT=
+=== STAGE6_COMPAT_START ===
+OS=Ubuntu 26.04.1 LTS
+UNAME=6.6.118-android15-8-gc44b714366cc-abogki519650608-4k aarch64
+LOCALE=LANG=C.UTF-8 LC_ALL=C.UTF-8 
+BASH=GNU bash, version 5.3.9(1)-release (aarch64-unknown-linux-gnu)
+APT=apt 3.2.1 (arm64)
+DPKG=Debian 'dpkg' package management program version 1.23.7 (arm64).
+USR_LOCAL_BIN_COUNT=57
+BRIDGE_VER=marks-bridge proto=2
+TOOL python3=INSTALLED(Python 3.14.4 )
+TOOL pip3=NOT_PREINSTALLED
+TOOL uv=INSTALLED(uv: binary not found )
+TOOL node=NOT_PREINSTALLED
+TOOL npm=NOT_PREINSTALLED
+TOOL gcc=NOT_PREINSTALLED
+TOOL g++=NOT_PREINSTALLED
+TOOL clang=NOT_PREINSTALLED
+TOOL cmake=NOT_PREINSTALLED
+TOOL make=NOT_PREINSTALLED
+TOOL rustc=NOT_PREINSTALLED
+TOOL cargo=NOT_PREINSTALLED
+TOOL java=NOT_PREINSTALLED
+TOOL git=NOT_PREINSTALLED
+TOOL ssh=INSTALLED(unknown option -- -
+ )
+TOOL ssh-keygen=INSTALLED(unknown option -- -
+ )
+TOOL tmux=NOT_PREINSTALLED
+TOOL vim=INSTALLED(VIM - Vi IMproved 9.1 (2024 Jan 02, compiled Oct 13 2026 12:47:02) )
+TOOL less=INSTALLED(less 668 (GNU regular expressions) )
+TOOL man=NOT_PREINSTALLED
+TOOL curl=INSTALLED(curl 8.18.0 (aarch64-unknown-linux-gnu) libcurl/8.18.0 OpenSSL/3.5.5 zlib/1.3.1 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.2 libssh2/1.11.1 nghttp2/1.68.0 librtmp/2.3 mit-krb5/1.22.1 OpenLDAP/2.6.10 )
+TOOL tar=INSTALLED(tar (GNU tar) 1.35 )
+[38;2;91;168;255mTRUECOLOR_中文_🚀[0m
+BURST_LINES=10000
+DOCTOR_STATUS=marks-doctor (HEALTHY):
+DEV_INFO={"androidVersion":"16","sdkInt":36,"model":"25060RK16C","abi":"arm64-v8a","freeStorageBytes":73570619392,"batteryPct":92,"charging":false,"networkType":"cellular","connected":true}
+
+RES_SESSIONS=1/16
+RES_VT_RESIDENT_BYTES=542791 RES_VT_COMPRESSED_BYTES=145479
+RES_PTY_RING_BYTES=8388608 RES_FREE_DISK_MIB=70162
+RES_WARNINGS=[]
+STAGE6_COMPAT=PASS
+======================================================================
+DRILL_SUMMARY: stage4=FAIL, stage4_cleanup=PASS, logs=PASS, stage3=PASS, stage3_verify=PASS, stage3_cleanup=PASS, stage6=PASS

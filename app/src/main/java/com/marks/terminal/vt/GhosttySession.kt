@@ -3,7 +3,10 @@ package com.marks.terminal.vt
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.os.ParcelFileDescriptor
+import com.marks.terminal.service.MarksDiagnostics
+import com.marks.terminal.service.PtyIoSnapshot
 import java.io.Closeable
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -47,6 +50,12 @@ class GhosttySession(
     private val handleLock = ReentrantReadWriteLock()
     private val safeInitialCols = clampGridDim(initialCols, 80)
     private val safeInitialRows = clampGridDim(initialRows, 24)
+    @Volatile
+    var currentCols: Int = safeInitialCols
+        private set
+    @Volatile
+    var currentRows: Int = safeInitialRows
+        private set
     private var snapshotBuf: ByteBuffer = TerminalSnapshot.allocateDirect(safeInitialCols, safeInitialRows)
     private var snapshot = TerminalSnapshot(snapshotBuf)
 
@@ -77,7 +86,18 @@ class GhosttySession(
             onProgramStatus?.invoke(state, kind, progress, id, app, title, message)
         }
         override fun onBell() { onBell?.invoke() }
-        override fun onSessionClosed() { onClosed?.invoke() }
+        override fun onSessionClosed() {
+            val st = runCatching { getIoStats() }.getOrNull()
+            if (st != null) {
+                MarksDiagnostics.recordIoEvent(
+                    "VT_CLOSED",
+                    "session=$sessionId rx=${st.rxBytes} tx=${st.txBytes} r_err=${st.readErrors} w_err=${st.writeErrors} slow=${st.slowWrites} max_us=${st.maxWriteUs} errno=${st.lastErrno}",
+                )
+            } else {
+                MarksDiagnostics.recordIoEvent("VT_CLOSED", "session=$sessionId")
+            }
+            onClosed?.invoke()
+        }
     }
 
     @Volatile
@@ -133,28 +153,36 @@ class GhosttySession(
             sock.outputStream.flush()
 
             // Read header line byte-by-byte so ring bytes stay unread in kernel socket buffer.
-            val inp = sock.inputStream
-            val lineBuf = StringBuilder()
-            while (lineBuf.length < 160) {
-                val b = inp.read()
-                if (b < 0 || b == '\n'.code) break
-                if (b != '\r'.code) lineBuf.append(b.toChar())
-            }
-            val parsed = AttachHeader.parse(lineBuf.toString())
+            val headerLine = readAttachHeaderLine(sock.inputStream)
+            val parsed = headerLine?.let { AttachHeader.parse(it) }
             if (parsed == null) {
+                MarksDiagnostics.recordIoEvent(
+                    "VT_ATTACH",
+                    "session=$sessionId invalid_header=${headerLine ?: "<truncated_or_eof>"}",
+                )
                 sock.close()
                 return null
             }
             lastAttachHeader = parsed
+            currentCols = safeCols
+            currentRows = safeRows
             val rawFd = ParcelFileDescriptor.dup(sock.fileDescriptor).detachFd()
             sock.close()
             val attached = withHandleRead(false) { h -> GhosttyNative.nativeAttachSocketFd(h, rawFd) }
             if (!attached) {
+                MarksDiagnostics.recordIoEvent("VT_ATTACH", "session=$sessionId nativeAttachSocketFd=false")
                 runCatching { ParcelFileDescriptor.adoptFd(rawFd).close() }
                 return null
             }
+            if (parsed.historyTruncated) {
+                MarksDiagnostics.recordIoEvent(
+                    "VT_ATTACH",
+                    "session=$sessionId truncated=true seq=${parsed.currentByteSeq} replay=${parsed.replayBytes}",
+                )
+            }
             parsed
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            MarksDiagnostics.recordIoEvent("VT_ATTACH", "session=$sessionId error=${t.javaClass.simpleName}:${t.message.orEmpty()}")
             runCatching { sock.close() }
             null
         }
@@ -163,7 +191,9 @@ class GhosttySession(
     fun isSocketAlive(): Boolean =
         withHandleRead(false) { h -> GhosttyNative.nativeIsSocketAlive(h) }
 
-    fun feedBytes(bytes: ByteArray, offset: Int = 0, len: Int = bytes.size) {
+    fun feedBytes(bytes: ByteArray, offset: Int = 0, len: Int = bytes.size - offset) {
+        validateFeedRange(bytes.size, offset, len)
+        if (len == 0) return
         withHandleRead(Unit) { h -> GhosttyNative.nativeFeedBytes(h, bytes, offset, len) }
     }
 
@@ -174,7 +204,22 @@ class GhosttySession(
         if (cols <= 0 || rows <= 0) return
         val safeCols = cols.coerceIn(1, 65535)
         val safeRows = rows.coerceIn(1, 65535)
+        currentCols = safeCols
+        currentRows = safeRows
         withHandleRead(Unit) { h -> GhosttyNative.nativeResize(h, safeCols, safeRows, cellW, cellH) }
+    }
+
+    /** Replaces the full 256-color palette, foreground/background/cursor colors, and default cursor style. */
+    fun setColors(appearance: ThemeAppearance): Boolean = withHandleWrite(false) { h ->
+        val t = appearance.tokens
+        GhosttyNative.nativeSetColors(
+            h,
+            appearance.theme.palette256.toIntArray(),
+            t.text,
+            t.terminal,
+            t.accent,
+            appearance.cursorShape.nativeStyle,
+        )
     }
 
     @Synchronized
@@ -278,24 +323,32 @@ class GhosttySession(
     fun isRenderHeld(): Boolean =
         withHandleRead(false) { h -> GhosttyNative.nativeIsRenderHeld(h) }
 
-    fun searchStart(query: String?, caseSensitive: Boolean): Boolean =
-        withHandleRead(false) { h -> GhosttyNative.nativeSearchStart(h, query, caseSensitive) }
+    fun getIoStats(): PtyIoSnapshot? = withHandleRead(null) { h ->
+        parseIoStatsArray(sessionId, GhosttyNative.nativeGetIoStats(h))
+    }
 
-    fun searchStep(): IntArray? =
-        withHandleRead(null) { h -> GhosttyNative.nativeSearchStep(h) }
-
-    fun searchSelect(nextOlder: Boolean): IntArray? =
-        withHandleRead(null) { h -> GhosttyNative.nativeSearchSelect(h, nextOlder) }
-
-    fun searchViewportMatches(): IntArray? =
-        withHandleRead(null) { h -> GhosttyNative.nativeSearchGetViewportMatches(h) }
-
-    fun searchClear() {
-        withHandleRead(Unit) { h -> GhosttyNative.nativeSearchClear(h) }
+    fun setRawIoLogPath(
+        path: String?,
+        maxBytes: Long = MarksDiagnostics.PTY_IO_LOG_MAX_BYTES,
+    ): Boolean = withHandleRead(false) { h ->
+        GhosttyNative.nativeSetIoLogConfig(h, path, maxBytes)
     }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        val closeStats = runCatching {
+            val h = handle
+            if (h != 0L) parseIoStatsArray(sessionId, GhosttyNative.nativeGetIoStats(h)) else null
+        }.getOrNull()
+        if (closeStats != null && (closeStats.rxBytes > 0 || closeStats.txBytes > 0 ||
+                closeStats.readErrors > 0 || closeStats.writeErrors > 0 || closeStats.slowWrites > 0)
+        ) {
+            MarksDiagnostics.recordIoEvent(
+                "VT_CLOSE",
+                "session=$sessionId rx=${closeStats.rxBytes} tx=${closeStats.txBytes} " +
+                    "err=${closeStats.readErrors + closeStats.writeErrors} slow=${closeStats.slowWrites} max_us=${closeStats.maxWriteUs}",
+            )
+        }
         val h: Long
         val wl = handleLock.writeLock()
         wl.lock()
@@ -314,8 +367,50 @@ class GhosttySession(
     }
 
     companion object {
+        internal const val MAX_ATTACH_HEADER_BYTES = 160
         internal const val MAX_SNAPSHOT_PACK_RETRIES = 4
         internal const val MAX_SNAPSHOT_BUFFER_BYTES = 16 * 1024 * 1024
+
+        internal fun readAttachHeaderLine(inp: InputStream, maxLen: Int = MAX_ATTACH_HEADER_BYTES): String? {
+            val lineBuf = StringBuilder()
+            var readBytes = 0
+            var sawNewline = false
+            while (readBytes < maxLen) {
+                val b = inp.read()
+                if (b < 0) break
+                readBytes++
+                if (b == '\n'.code) {
+                    sawNewline = true
+                    break
+                }
+                if (b != '\r'.code) lineBuf.append(b.toChar())
+            }
+            return if (sawNewline) lineBuf.toString() else null
+        }
+
+        internal fun parseIoStatsArray(sessionId: Int, arr: LongArray?): PtyIoSnapshot? {
+            if (arr == null || arr.size < 9) return null
+            return PtyIoSnapshot(
+                sessionId = sessionId,
+                rxBytes = arr[0],
+                txBytes = arr[1],
+                rxChunks = arr[2],
+                txChunks = arr[3],
+                readErrors = arr[4],
+                writeErrors = arr[5],
+                slowWrites = arr[6],
+                maxWriteUs = arr[7],
+                lastErrno = arr[8].toInt(),
+            )
+        }
+
+        internal fun validateFeedRange(arraySize: Int, offset: Int, len: Int) {
+            if (offset < 0 || len < 0 || offset > arraySize || len > arraySize - offset) {
+                throw IndexOutOfBoundsException(
+                    "Invalid feedBytes range: offset=$offset, len=$len, size=$arraySize",
+                )
+            }
+        }
 
         internal fun clampGridDim(value: Int, fallback: Int): Int =
             if (value <= 0) fallback else value.coerceAtMost(65535)

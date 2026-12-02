@@ -19,8 +19,11 @@ add_executable(marks_rootd
     rootd/rootd_hostexec.c
     rootd/rootd_tar.c
 )
-target_compile_options(marks_rootd PRIVATE -fPIE -D_GNU_SOURCE -Wall -Wextra)
-target_link_options(marks_rootd PRIVATE -pie)
+target_compile_options(marks_rootd PRIVATE
+    -fPIE -D_GNU_SOURCE -Wall -Wextra
+    -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+)
+target_link_options(marks_rootd PRIVATE -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
 set_target_properties(marks_rootd PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
     OUTPUT_NAME "marks_rootd"
@@ -30,8 +33,11 @@ set_target_properties(marks_rootd PROPERTIES
 
 # 2. Android Host Root bridge CLI client (libmarks_asu.so -> /usr/local/bin/asu)
 add_executable(marks_asu asu_client.c)
-target_compile_options(marks_asu PRIVATE -fPIE -D_GNU_SOURCE -Wall -Wextra)
-target_link_options(marks_asu PRIVATE -pie)
+target_compile_options(marks_asu PRIVATE
+    -fPIE -D_GNU_SOURCE -Wall -Wextra
+    -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+)
+target_link_options(marks_asu PRIVATE -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
 set_target_properties(marks_asu PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
     OUTPUT_NAME "marks_asu"
@@ -41,8 +47,11 @@ set_target_properties(marks_asu PROPERTIES
 
 # 3. Zero-dependency Android App Bridge CLI (libmarks_bridge.so -> /usr/local/bin/marks-bridge)
 add_executable(marks_bridge marks_bridge_cli.c)
-target_compile_options(marks_bridge PRIVATE -fPIE -D_GNU_SOURCE -Wall -Wextra)
-target_link_options(marks_bridge PRIVATE -pie)
+target_compile_options(marks_bridge PRIVATE
+    -fPIE -D_GNU_SOURCE -Wall -Wextra
+    -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+)
+target_link_options(marks_bridge PRIVATE -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
 set_target_properties(marks_bridge PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
     OUTPUT_NAME "marks_bridge"
@@ -61,8 +70,12 @@ add_library(marks_vt SHARED
     vt/marks_vt_callbacks.c
     vt/marks_vt_snapshot.c
     vt/marks_vt_input.c
-    vt/marks_vt_search.c
     vt/marks_vt_utf8.c
+    vt/marks_vt_iolog.c
 )
-target_compile_options(marks_vt PRIVATE -D_GNU_SOURCE -Wall -Wextra)
+target_compile_options(marks_vt PRIVATE
+    -D_GNU_SOURCE -Wall -Wextra
+    -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+)
+target_link_options(marks_vt PRIVATE -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
 target_link_libraries(marks_vt PRIVATE ghostty_vt log)

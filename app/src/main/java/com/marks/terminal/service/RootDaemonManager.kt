@@ -225,20 +225,39 @@ object RootDaemonManager {
         }.getOrNull()
     }
 
-    private fun sendSingleLineRpc(sockPath: String, command: String, timeoutMs: Int = 2000): String? {
+    private fun sendSingleLineRpc(
+        sockPath: String,
+        command: String,
+        timeoutMs: Int = 2000,
+        logErrors: Boolean = true,
+    ): String? {
         if (!File(sockPath).exists()) return null
-        return runCatching {
+        val t0 = System.nanoTime()
+        return try {
             LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
                 sock.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
                 sock.soTimeout = timeoutMs
                 sock.outputStream.write("$command\n".toByteArray(StandardCharsets.UTF_8))
                 sock.outputStream.flush()
-                sock.inputStream.bufferedReader().readLine()
+                val line = sock.inputStream.bufferedReader().readLine()
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                if (elapsedMs >= MarksDiagnostics.SLOW_RPC_THRESHOLD_MS) {
+                    val opName = command.substringBefore(' ')
+                    MarksDiagnostics.recordIoEvent("ROOTD", "slow_rpc op=$opName elapsed_ms=$elapsedMs")
+                }
+                line
             }
-        }.getOrNull()
+        } catch (t: Throwable) {
+            if (logErrors) {
+                val opName = command.substringBefore(' ')
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                MarksDiagnostics.recordIoEvent("ROOTD", "rpc_err op=$opName elapsed_ms=$elapsedMs err=${t.javaClass.simpleName}:${t.message.orEmpty()}")
+            }
+            null
+        }
     }
 
-    fun ping(sockPath: String): Boolean = sendSingleLineRpc(sockPath, "PING", 1000) == "PONG"
+    fun ping(sockPath: String): Boolean = sendSingleLineRpc(sockPath, "PING", 1000, logErrors = false) == "PONG"
 
     fun queryVersion(sockPath: String): Int =
         parseVersionResponse(sendSingleLineRpc(sockPath, "VERSION", 1000))
@@ -258,6 +277,11 @@ object RootDaemonManager {
     fun ensureDaemonRunning(context: Context): Boolean {
         val sockPath = socketPath(context)
         val suBin = RootfsInstaller.findSuBinary()
+        val ownRoots = listOf(
+            context.filesDir.absolutePath,
+            runCatching { context.filesDir.canonicalPath }.getOrDefault(context.filesDir.absolutePath),
+        ).distinct()
+        val auditFile = File(context.filesDir, "logs/security-audit.log")
         if (ping(sockPath)) {
             val ver = queryVersion(sockPath)
             if (!needsDaemonUpgrade(ver)) {
@@ -270,6 +294,8 @@ object RootDaemonManager {
                 RootfsInstaller.runSuCommand(
                     suBin,
                     "if [ -f '$pidFile' ]; then kill -TERM \$(cat '$pidFile') 2>/dev/null || true; fi",
+                    allowedOwnRoots = ownRoots,
+                    auditFile = auditFile,
                 )
             }
             val stopDeadline = System.currentTimeMillis() + 2000L
@@ -278,12 +304,22 @@ object RootDaemonManager {
             }
         }
 
+        val startMs = System.currentTimeMillis()
+        MarksLog.i("RootDaemon", "starting marks-rootd sock=${File(sockPath).name}")
         val rootdBin = File(context.applicationInfo.nativeLibraryDir, "libmarks_rootd.so").absolutePath
         val filesDir = context.filesDir.absolutePath
         val uid = Process.myUid()
         val cmd = "'$rootdBin' --files-dir '$filesDir' --app-uid $uid"
-        val (rc, out) = RootfsInstaller.runSuCommand(suBin, cmd)
+        val (rc, out) = RootfsInstaller.runSuCommand(
+            suBin,
+            cmd,
+            allowedOwnRoots = ownRoots,
+            auditFile = auditFile,
+        )
         if (rc != 0) {
+            val elapsedMs = System.currentTimeMillis() - startMs
+            MarksLog.e("RootDaemon", "Failed to start marks-rootd rc=$rc out=$out")
+            MarksDiagnostics.recordIoEvent("ROOTD", "start_err rc=$rc ms=$elapsedMs msg=$out")
             throw IOException("Failed to start marks-rootd (rc=$rc): $out")
         }
 
@@ -291,10 +327,18 @@ object RootDaemonManager {
         while (System.currentTimeMillis() < deadline) {
             if (ping(sockPath)) {
                 ensureTerminfoCompiled(sockPath)
+                val elapsedMs = System.currentTimeMillis() - startMs
+                MarksLog.i("RootDaemon", "marks-rootd ready in ${elapsedMs}ms")
+                if (elapsedMs >= 1000L) {
+                    MarksDiagnostics.recordIoEvent("ROOTD", "slow_start ms=$elapsedMs")
+                }
                 return true
             }
             Thread.sleep(50L)
         }
+        val elapsedMs = System.currentTimeMillis() - startMs
+        MarksLog.w("RootDaemon", "marks-rootd ping timeout after ${elapsedMs}ms")
+        MarksDiagnostics.recordIoEvent("ROOTD", "start_timeout ms=$elapsedMs sock=${File(sockPath).name}")
         return false
     }
 
@@ -311,6 +355,7 @@ object RootDaemonManager {
     fun listSessions(sockPath: String): List<RootdSessionInfo> {
         val out = ArrayList<RootdSessionInfo>()
         if (!File(sockPath).exists()) return out
+        val t0 = System.nanoTime()
         runCatching {
             LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
                 sock.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
@@ -324,24 +369,40 @@ object RootDaemonManager {
                     parseSessionLine(line)?.let(out::add)
                 }
             }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            if (elapsedMs >= MarksDiagnostics.SLOW_RPC_THRESHOLD_MS) {
+                MarksDiagnostics.recordIoEvent("ROOTD", "slow_rpc op=LIST elapsed_ms=$elapsedMs count=${out.size}")
+            }
+        }.onFailure { err ->
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            MarksDiagnostics.recordIoEvent("ROOTD", "rpc_err op=LIST elapsed_ms=$elapsedMs err=${err.javaClass.simpleName}:${err.message.orEmpty()}")
         }
         return out
     }
 
     fun createSessionV2(sockPath: String, cols: Int, rows: Int, title: String = "bash"): NewSessionResult {
-        LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
-            sock.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
-            sock.soTimeout = 3000
-            val cleanTitle = title.replace('\n', ' ').replace('\r', ' ').ifBlank { "bash" }
-            sock.outputStream.write("NEW $cols $rows $cleanTitle\n".toByteArray(StandardCharsets.UTF_8))
-            sock.outputStream.flush()
-            val line = sock.inputStream.bufferedReader().readLine() ?: throw IOException("EOF from rootd")
-            return parseNewSessionResponse(line) ?: throw IOException("rootd NEW error: $line")
+        val t0 = System.nanoTime()
+        return try {
+            LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
+                sock.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
+                sock.soTimeout = 3000
+                val cleanTitle = title.replace('\n', ' ').replace('\r', ' ').ifBlank { "bash" }
+                sock.outputStream.write("NEW $cols $rows $cleanTitle\n".toByteArray(StandardCharsets.UTF_8))
+                sock.outputStream.flush()
+                val line = sock.inputStream.bufferedReader().readLine() ?: throw IOException("EOF from rootd")
+                val parsed = parseNewSessionResponse(line) ?: throw IOException("rootd NEW error: $line")
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                if (elapsedMs >= MarksDiagnostics.SLOW_RPC_THRESHOLD_MS) {
+                    MarksDiagnostics.recordIoEvent("ROOTD", "slow_rpc op=NEW elapsed_ms=$elapsedMs id=${parsed.id}")
+                }
+                parsed
+            }
+        } catch (t: Throwable) {
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            MarksDiagnostics.recordIoEvent("ROOTD", "rpc_err op=NEW elapsed_ms=$elapsedMs err=${t.javaClass.simpleName}:${t.message.orEmpty()}")
+            throw t
         }
     }
-
-    fun createSession(sockPath: String, cols: Int, rows: Int, title: String = "bash"): Int =
-        createSessionV2(sockPath, cols, rows, title).id
 
     fun resizeSession(sockPath: String, id: Int, cols: Int, rows: Int, wPx: Int, hPx: Int): Boolean {
         return sendSingleLineRpc(sockPath, "RESIZE $id $cols $rows $wPx $hPx", 1000)?.startsWith("OK") == true
@@ -352,19 +413,25 @@ object RootDaemonManager {
     }
 
     fun execCommand(sockPath: String, cmd: String, timeoutMs: Int = 15000): String {
-        LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
-            sock.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
-            sock.soTimeout = timeoutMs
-            val clean = cmd.replace('\n', ';')
-            sock.outputStream.write("EXEC $clean\n".toByteArray(StandardCharsets.UTF_8))
-            sock.outputStream.flush()
-            return sock.inputStream.bufferedReader().readText()
+        val t0 = System.nanoTime()
+        return try {
+            LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
+                sock.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
+                sock.soTimeout = timeoutMs
+                val clean = cmd.replace('\n', ';')
+                sock.outputStream.write("EXEC $clean\n".toByteArray(StandardCharsets.UTF_8))
+                sock.outputStream.flush()
+                val out = sock.inputStream.bufferedReader().readText()
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                if (elapsedMs >= MarksDiagnostics.SLOW_RPC_THRESHOLD_MS) {
+                    MarksDiagnostics.recordIoEvent("ROOTD", "slow_rpc op=EXEC elapsed_ms=$elapsedMs bytes=${out.length}")
+                }
+                out
+            }
+        } catch (t: Throwable) {
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            MarksDiagnostics.recordIoEvent("ROOTD", "rpc_err op=EXEC elapsed_ms=$elapsedMs err=${t.javaClass.simpleName}:${t.message.orEmpty()}")
+            throw t
         }
-    }
-
-    // Legacy no-op retained until Stage 4 AndroidBridgeServer (app-bridge.sock) lands.
-    @Suppress("UNUSED_PARAMETER")
-    fun syncClipboardToDaemon(sockPath: String, text: String) {
-        // Intentional no-op: v2 rootd does not handle CLIP_SET on rootd.sock.
     }
 }

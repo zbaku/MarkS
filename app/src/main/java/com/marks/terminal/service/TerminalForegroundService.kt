@@ -14,9 +14,12 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.marks.terminal.MainActivity
+import com.marks.terminal.R
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -30,6 +33,10 @@ class TerminalForegroundService : Service() {
     private var proxyManager: ProxyEnvironmentManager? = null
     private var bridgeServer: AndroidBridgeServer? = null
     private var lastSessionCount: Int = 0
+    private var lastStatusText: String = DEFAULT_STATUS_TEXT
+    private val serviceIoExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "MarksServiceIo").apply { isDaemon = true }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -42,12 +49,21 @@ class TerminalForegroundService : Service() {
         wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "MarkS:WifiLock")?.apply {
             setReferenceCounted(false)
         }
-        dnsSync = NetworkDnsSync(this).apply { start() }
-        proxyManager = ProxyEnvironmentManager(this)
-        val router = AndroidBridgeRouter(this, proxyManager!!) { bridgeServer?.inFlightCount() ?: 0 }
-        val server = AndroidBridgeServer(AndroidBridgeServer.socketPath(this), router)
-        isBridgeListening = server.start()
-        bridgeServer = server
+        serviceIoExecutor.execute {
+            runCatching {
+                val dns = NetworkDnsSync(this).apply { start() }
+                val proxy = ProxyEnvironmentManager(this).apply { runCatching { syncEffectiveEnv() } }
+                val router = AndroidBridgeRouter(this, proxy) { bridgeServer?.inFlightCount() ?: 0 }
+                val server = AndroidBridgeServer(AndroidBridgeServer.socketPath(this), router)
+                dnsSync = dns
+                proxyManager = proxy
+                isBridgeListening = server.start()
+                bridgeServer = server
+                MarksLog.i(TAG, "Bridge listening=$isBridgeListening")
+            }.onFailure { err ->
+                MarksLog.e(TAG, "Service IO init failed", err)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -61,28 +77,35 @@ class TerminalForegroundService : Service() {
             }
             ACTION_REBIND_BRIDGE -> {
                 lastSessionCount = resolveNextSessionCount(ACTION_REBIND_BRIDGE, false, 0, lastSessionCount)
+                val status = intent.getStringExtra(EXTRA_STATUS_TEXT) ?: lastStatusText
+                lastStatusText = status
                 updatePowerLocksForSessions(lastSessionCount)
-                dnsSync?.syncCurrent()
-                if (!isBridgeListening || !java.io.File(AndroidBridgeServer.socketPath(this)).exists()) {
-                    bridgeServer?.stop()
-                    val router = AndroidBridgeRouter(this, proxyManager ?: ProxyEnvironmentManager(this)) { bridgeServer?.inFlightCount() ?: 0 }
-                    val server = AndroidBridgeServer(AndroidBridgeServer.socketPath(this), router)
-                    isBridgeListening = server.start()
-                    bridgeServer = server
+                promoteToForeground(lastSessionCount, status)
+                serviceIoExecutor.execute {
+                    runCatching {
+                        dnsSync?.syncCurrent()
+                        if (!isBridgeListening || !java.io.File(AndroidBridgeServer.socketPath(this)).exists()) {
+                            bridgeServer?.stop()
+                            val proxy = proxyManager ?: ProxyEnvironmentManager(this).also { proxyManager = it }
+                            val router = AndroidBridgeRouter(this, proxy) { bridgeServer?.inFlightCount() ?: 0 }
+                            val server = AndroidBridgeServer(AndroidBridgeServer.socketPath(this), router)
+                            isBridgeListening = server.start()
+                            bridgeServer = server
+                            MarksLog.i(TAG, "Bridge rebound listening=$isBridgeListening")
+                        }
+                    }.onFailure { err ->
+                        MarksLog.e(TAG, "Bridge rebind failed", err)
+                    }
                 }
             }
             else -> {
                 val hasExtra = intent?.hasExtra(EXTRA_SESSION_COUNT) == true
                 val extraVal = if (hasExtra) intent!!.getIntExtra(EXTRA_SESSION_COUNT, lastSessionCount) else lastSessionCount
                 lastSessionCount = resolveNextSessionCount(intent?.action, hasExtra, extraVal, lastSessionCount)
-                val status = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "Ubuntu 26.04 LTS 运行中"
+                val status = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: lastStatusText
+                lastStatusText = status
                 updatePowerLocksForSessions(lastSessionCount)
-                val notif = buildOngoingNotification(lastSessionCount, status)
-                if (Build.VERSION.SDK_INT >= 34) {
-                    startForeground(ONGOING_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                } else {
-                    startForeground(ONGOING_NOTIF_ID, notif)
-                }
+                promoteToForeground(lastSessionCount, status)
             }
         }
         return START_STICKY
@@ -100,14 +123,29 @@ class TerminalForegroundService : Service() {
 
     override fun onDestroy() {
         isBridgeListening = false
-        runCatching { bridgeServer?.stop() }
-        runCatching { dnsSync?.stop() }
+        runCatching {
+            serviceIoExecutor.execute {
+                runCatching { bridgeServer?.stop() }
+                runCatching { dnsSync?.stop() }
+            }
+            serviceIoExecutor.shutdown()
+        }
         runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
         runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun promoteToForeground(sessionCount: Int, statusText: String) {
+        ensureChannels(this)
+        val notif = buildOngoingNotification(sessionCount, statusText)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(ONGOING_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(ONGOING_NOTIF_ID, notif)
+        }
+    }
 
     private fun buildOngoingNotification(sessionCount: Int, statusText: String): Notification {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
@@ -118,13 +156,13 @@ class TerminalForegroundService : Service() {
         val stopPi = PendingIntent.getService(this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
         return NotificationCompat.Builder(this, CHANNEL_ONGOING)
-            .setSmallIcon(android.R.drawable.ic_menu_edit)
+            .setSmallIcon(R.drawable.ic_stat_marks)
             .setContentTitle("MarkS 终端（${sessionCount} 个会话运行中）")
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pi)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止服务", stopPi)
+            .addAction(R.drawable.ic_notif_stop, "停止服务", stopPi)
             .build()
     }
 
@@ -133,9 +171,11 @@ class TerminalForegroundService : Service() {
         var isBridgeListening: Boolean = false
             private set
 
+        private const val TAG = "TerminalFgService"
         private const val CHANNEL_ONGOING = "marks_terminal_bg"
         private const val CHANNEL_ALERTS = "marks_terminal_alerts"
         private const val ONGOING_NOTIF_ID = 1001
+        private const val DEFAULT_STATUS_TEXT = "Ubuntu 26.04 LTS 运行中"
         private const val ACTION_UPDATE = "com.marks.terminal.ACTION_UPDATE"
         const val ACTION_STOP = "com.marks.terminal.ACTION_STOP"
         const val ACTION_REBIND_BRIDGE = "com.marks.terminal.ACTION_REBIND_BRIDGE"
@@ -182,12 +222,16 @@ class TerminalForegroundService : Service() {
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun stop(context: Context) {
-            runCatching { context.startService(Intent(context, TerminalForegroundService::class.java).apply { action = ACTION_STOP }) }
-        }
-
         fun rebindBridgeAndDns(context: Context) {
-            runCatching { context.startService(Intent(context, TerminalForegroundService::class.java).apply { action = ACTION_REBIND_BRIDGE }) }
+            runCatching {
+                ensureChannels(context)
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, TerminalForegroundService::class.java).apply { action = ACTION_REBIND_BRIDGE },
+                )
+            }.onFailure { err ->
+                MarksLog.w(TAG, "rebindBridgeAndDns failed", err)
+            }
         }
 
         fun postAlert(
@@ -215,7 +259,7 @@ class TerminalForegroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val notif = NotificationCompat.Builder(context, CHANNEL_ALERTS)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setSmallIcon(R.drawable.ic_stat_marks)
                 .setContentTitle(title.ifBlank { "MarkS" })
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))

@@ -57,7 +57,9 @@ int rootd_create_unix_listener(const char *path, uid_t owner_uid, gid_t owner_gi
 int rootd_connect_unix(const char *path);
 bool rootd_verify_app_peer(int fd);
 bool rootd_verify_container_peer(int fd, pid_t *out_pid);
+int rootd_read_line_fd_timeout(int fd, char *buf, size_t cap, int total_timeout_ms);
 int rootd_read_line_fd(int fd, char *buf, size_t cap);
+void rootd_set_socket_timeouts(int fd, int rcv_ms, int snd_ms);
 int rootd_send_fd(int sock, int fd_to_send);
 int rootd_recv_fd(int sock);
 
@@ -76,8 +78,6 @@ int rootd_session_resize(int id, uint16_t cols, uint16_t rows, uint16_t w_px, ui
 int rootd_session_fginfo(int id, char *out_buf, size_t out_cap);
 int rootd_session_kill(int id);
 void rootd_session_kill_all(void);
-int rootd_session_count_alive(void);
-void rootd_kill_process_tree(pid_t root_pid);
 void rootd_kill_session_tree(pid_t root_pid, const char *uuid);
 
 // Detached per-session PTY worker (rootd_pty_worker.c)
@@ -86,7 +86,6 @@ void rootd_pty_worker_main(int id, const char *uuid, uint16_t cols, uint16_t row
 
 // Host root exec worker & security (rootd_hostexec.c)
 bool rootd_is_destructive_command(uint32_t argc, char **argv);
-bool rootd_is_safe_shared_cwd(const char *cwd);
 void rootd_handle_host_exec_worker(int sock_fd, pid_t peer_pid);
 void rootd_audit_write(const char *event, pid_t peer_pid, const char *detail);
 

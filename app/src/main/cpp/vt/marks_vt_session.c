@@ -121,6 +121,59 @@ void vt_mark_socket_closed_and_notify(marks_vt_session_t *s, JNIEnv *existing_en
     vt_release_jni_env(s, attached);
 }
 
+void vt_apply_colors(marks_vt_session_t *s) {
+    static const GhosttyColorRgb base16[16] = {
+        { 0x1A, 0x1D, 0x23 }, // 0  black (Midnight ANSI)
+        { 0xF2, 0x6D, 0x6D }, // 1  red
+        { 0x6F, 0xD0, 0x8C }, // 2  green
+        { 0xF5, 0xC5, 0x42 }, // 3  yellow
+        { 0x5B, 0x9D, 0xFF }, // 4  blue
+        { 0xC5, 0x8A, 0xF9 }, // 5  magenta
+        { 0x4F, 0xD1, 0xC5 }, // 6  cyan
+        { 0xC9, 0xCE, 0xD6 }, // 7  white
+        { 0x4A, 0x51, 0x5C }, // 8  bright black
+        { 0xFF, 0x8A, 0x8A }, // 9  bright red
+        { 0x8F, 0xE3, 0xA8 }, // 10 bright green
+        { 0xFF, 0xD9, 0x66 }, // 11 bright yellow
+        { 0x85, 0xB8, 0xFF }, // 12 bright blue
+        { 0xD9, 0xA8, 0xFF }, // 13 bright magenta
+        { 0x7D, 0xE3, 0xD8 }, // 14 bright cyan
+        { 0xFF, 0xFF, 0xFF }, // 15 bright white
+    };
+    static const GhosttyColorRgb default_fg = { .r = 0xE6, .g = 0xE8, .b = 0xEC };
+    static const GhosttyColorRgb default_bg = { .r = 0x00, .g = 0x00, .b = 0x00 };
+    static const GhosttyColorRgb default_cursor = { .r = 0x5B, .g = 0x9D, .b = 0xFF };
+
+    const GhosttyColorRgb *fg = &default_fg;
+    const GhosttyColorRgb *bg = &default_bg;
+    const GhosttyColorRgb *cursor = &default_cursor;
+    GhosttyColorRgb palette[256];
+    if (s->has_theme) {
+        fg = &s->theme_fg;
+        bg = &s->theme_bg;
+        cursor = &s->theme_cursor;
+        memcpy(palette, s->theme_palette, sizeof(palette));
+    } else {
+        ghostty_color_palette_default(palette);
+        memcpy(palette, base16, sizeof(base16));
+    }
+
+    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, fg);
+    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, bg);
+    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, cursor);
+    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, palette);
+
+    if (s->has_theme) {
+        static const uint8_t reset_osc_colors[] =
+            "\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\";
+        ghostty_terminal_vt_write(s->terminal, reset_osc_colors, sizeof(reset_osc_colors) - 1u);
+    }
+
+    if (s->has_cursor_style) {
+        ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &s->theme_cursor_style);
+    }
+}
+
 void vt_configure_terminal(marks_vt_session_t *s) {
     bool pull_sb = true;
     ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK, &pull_sb);
@@ -137,35 +190,7 @@ void vt_configure_terminal(marks_vt_session_t *s) {
     GhosttyString ti = { .ptr = (const uint8_t *)terminfo_name, .len = sizeof(terminfo_name) - 1 };
     ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_TERMINFO_NAME, &ti);
 
-    GhosttyColorRgb default_fg = { .r = 0xE2, .g = 0xE6, .b = 0xED };
-    GhosttyColorRgb default_bg = { .r = 0x00, .g = 0x00, .b = 0x00 };
-    GhosttyColorRgb default_cursor = { .r = 0xE2, .g = 0xE6, .b = 0xED };
-    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &default_fg);
-    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &default_bg);
-    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &default_cursor);
-
-    GhosttyColorRgb palette[256];
-    ghostty_color_palette_default(palette);
-    static const GhosttyColorRgb base16[16] = {
-        { 0x00, 0x00, 0x00 }, // 0  black (crisp black text on colored bars like apt Progress)
-        { 0xEF, 0x44, 0x44 }, // 1  red
-        { 0x22, 0xC5, 0x5E }, // 2  green (vivid emerald, 9.24:1 contrast with #000000)
-        { 0xEA, 0xB3, 0x08 }, // 3  yellow
-        { 0x3B, 0x82, 0xF6 }, // 4  blue
-        { 0xC0, 0x84, 0xFC }, // 5  magenta
-        { 0x22, 0xD3, 0xEE }, // 6  cyan
-        { 0xE2, 0xE6, 0xED }, // 7  white
-        { 0x64, 0x74, 0x8B }, // 8  bright black
-        { 0xF8, 0x71, 0x71 }, // 9  bright red
-        { 0x4A, 0xDE, 0x80 }, // 10 bright green
-        { 0xFA, 0xCC, 0x15 }, // 11 bright yellow
-        { 0x60, 0xA5, 0xFA }, // 12 bright blue
-        { 0xE8, 0x79, 0xF9 }, // 13 bright magenta
-        { 0x67, 0xE8, 0xF9 }, // 14 bright cyan
-        { 0xFF, 0xFF, 0xFF }, // 15 bright white
-    };
-    memcpy(palette, base16, sizeof(base16));
-    ghostty_terminal_set(s->terminal, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, palette);
+    vt_apply_colors(s);
 
     GhosttyTerminalModeConfig modes[] = {
         { .mode = GHOSTTY_MODE_GRAPHEME_CLUSTER, .value = true },
@@ -228,13 +253,21 @@ static void *reader_thread_fn(void *arg) {
         if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = read(s->sock_fd, buf, sizeof(buf));
             if (n > 0) {
+                atomic_fetch_add_explicit(&s->io_rx_bytes, (uint64_t)n, memory_order_relaxed);
+                atomic_fetch_add_explicit(&s->io_rx_chunks, 1ULL, memory_order_relaxed);
+                vt_iolog_record(s, false, buf, (size_t)n);
                 pthread_mutex_lock(&s->lock);
                 ghostty_terminal_vt_write(s->terminal, buf, (size_t)n);
                 pthread_mutex_unlock(&s->lock);
                 if (!vt_check_render_hold(s, NULL)) {
                     vt_notify_frame_dirty(s);
                 }
-            } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+            } else if (n == 0) {
+                break;
+            } else if (errno != EINTR && errno != EAGAIN) {
+                int err = errno;
+                atomic_fetch_add_explicit(&s->io_read_errors, 1ULL, memory_order_relaxed);
+                atomic_store_explicit(&s->io_last_errno, err, memory_order_relaxed);
                 break;
             }
         }
@@ -262,6 +295,16 @@ static uint16_t clamp_vt_dim(jint v, uint16_t fallback) {
     if (v <= 0) return fallback;
     if (v > UINT16_MAX) return UINT16_MAX;
     return (uint16_t)v;
+}
+
+static inline GhosttyColorRgb argb_to_rgb(jint argb) {
+    uint32_t v = (uint32_t)argb;
+    GhosttyColorRgb c = {
+        .r = (uint8_t)((v >> 16) & 0xFFu),
+        .g = (uint8_t)((v >> 8) & 0xFFu),
+        .b = (uint8_t)(v & 0xFFu),
+    };
+    return c;
 }
 
 JNIEXPORT jlong JNICALL
@@ -316,6 +359,7 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeCreate(
         return 0;
     }
 
+    vt_iolog_init(s);
     vt_configure_terminal(s);
     return (jlong)(intptr_t)s;
 }
@@ -337,8 +381,6 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeDestroy(JNIEnv *env, jclass clazz
     if (s->reader_started) { pthread_join(s->reader_thread, NULL); s->reader_started = false; }
     if (s->listener_ref) { (*env)->DeleteGlobalRef(env, s->listener_ref); s->listener_ref = NULL; }
 
-    free(s->search_needle);
-    if (s->search) ghostty_search_free(s->search);
     ghostty_selection_gesture_event_free(s->sel_deep_press);
     ghostty_selection_gesture_event_free(s->sel_release);
     ghostty_selection_gesture_event_free(s->sel_drag);
@@ -352,6 +394,7 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeDestroy(JNIEnv *env, jclass clazz
     ghostty_render_state_row_iterator_free(s->row_iter);
     ghostty_render_state_free(s->render_state);
     ghostty_terminal_free(s->terminal);
+    vt_iolog_destroy(s);
     pthread_mutex_destroy(&s->lock);
     pthread_mutex_destroy(&s->write_lock);
     free(s);
@@ -398,10 +441,13 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeIsSocketAlive(JNIEnv *env, jclass
 }
 
 JNIEXPORT void JNICALL
-Java_com_marks_terminal_vt_GhosttyNative_nativeFeedBytes(JNIEnv *env, jclass clazz, jlong handle, jbyteArray data, jint offset, jint len) {
+Java_com_marks_terminal_vt_GhosttyNative_nativeFeedBytes(
+    JNIEnv *env, jclass clazz, jlong handle, jbyteArray data, jint offset, jint len) {
     (void)clazz;
     marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
-    if (!s || !data || len <= 0) return;
+    if (!s || !data || offset < 0 || len <= 0) return;
+    jsize arr_len = (*env)->GetArrayLength(env, data);
+    if (offset > arr_len || len > arr_len - offset) return;
     jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
     if (!bytes) return;
     pthread_mutex_lock(&s->lock);
@@ -425,7 +471,7 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeWriteBytes(JNIEnv *env, jclass cl
     pthread_mutex_lock(&s->write_lock);
     if (s->sock_fd >= 0) {
         had_sock = true;
-        rc = vt_write_all_fd(s->sock_fd, (const uint8_t *)bytes, (size_t)len);
+        rc = vt_write_session(s, (const uint8_t *)bytes, (size_t)len);
     }
     pthread_mutex_unlock(&s->write_lock);
     (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
@@ -460,6 +506,44 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeResize(JNIEnv *env, jclass clazz,
     }
     pthread_mutex_unlock(&s->lock);
     vt_notify_frame_dirty(s);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_marks_terminal_vt_GhosttyNative_nativeSetColors(
+    JNIEnv *env, jclass clazz, jlong handle, jintArray palette_arr, jint fg, jint bg, jint cursor, jint cursor_style) {
+    (void)clazz;
+    marks_vt_session_t *s = (marks_vt_session_t *)(intptr_t)handle;
+    if (!s || !palette_arr) return JNI_FALSE;
+    jsize pal_len = (*env)->GetArrayLength(env, palette_arr);
+    if (pal_len != 256 && pal_len != 16) return JNI_FALSE;
+    jint pal[256];
+    (*env)->GetIntArrayRegion(env, palette_arr, 0, pal_len, pal);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); return JNI_FALSE; }
+
+    GhosttyCursorStyle mapped_style = GHOSTTY_CURSOR_STYLE_BLOCK;
+    if (cursor_style == 0) mapped_style = GHOSTTY_CURSOR_STYLE_BAR;
+    else if (cursor_style == 2) mapped_style = GHOSTTY_CURSOR_STYLE_UNDERLINE;
+
+    pthread_mutex_lock(&s->lock);
+    if (pal_len == 16) {
+        ghostty_color_palette_default(s->theme_palette);
+    }
+    for (jsize i = 0; i < pal_len; i++) s->theme_palette[i] = argb_to_rgb(pal[i]);
+    s->theme_fg = argb_to_rgb(fg);
+    s->theme_bg = argb_to_rgb(bg);
+    s->theme_cursor = argb_to_rgb(cursor);
+    s->has_theme = true;
+    s->theme_cursor_style = mapped_style;
+    s->has_cursor_style = true;
+    vt_apply_colors(s);
+    // Feed DECSCUSR reset (CSI 0 SP q) so the live cursor immediately adopts the chosen default style.
+    static const uint8_t decscusr_reset[] = { 0x1B, '[', '0', ' ', 'q' };
+    ghostty_terminal_vt_write(s->terminal, decscusr_reset, sizeof(decscusr_reset));
+    // Palette remap recolors cells that are not content-dirty: force the next pack to be a full frame.
+    s->has_packed_snapshot = false;
+    pthread_mutex_unlock(&s->lock);
+    vt_notify_frame_dirty(s);
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL

@@ -40,6 +40,8 @@ class TerminalGestureController(
     private val getGridOriginY: () -> Float = { 0f },
     private val onSelectionCleared: () -> Unit = {},
     private val onDirectCursorMove: (targetOffset: Int, textLen: Int) -> Unit = { _, _ -> },
+    private val dispatchMouseEvent: (GhosttySession, Int, Int, Int, Float, Float, Int, Int) -> Boolean =
+        { s, action, button, mods, x, y, w, h -> s.sendMouse(action, button, mods, x, y, w, h) },
 ) {
     var isScaling: Boolean = false
         private set
@@ -334,7 +336,9 @@ class TerminalGestureController(
         val snap = getSnapshot()
         if (snap != null && snap.isMouseTracking) {
             val btn = if (lines > 0) GhosttyNative.MOUSE_BUTTON_FIVE else GhosttyNative.MOUSE_BUTTON_FOUR
-            repeat(abs(lines)) { s.sendMouse(GhosttyNative.MOUSE_ACTION_PRESS, btn, 0, x, y, view.width, view.height) }
+            repeat(abs(lines)) {
+                dispatchMouseEvent(s, GhosttyNative.MOUSE_ACTION_PRESS, btn, 0, x, y, view.width, view.height)
+            }
         } else if (snap != null && snap.isAltScreen) {
             val key = if (lines > 0) GhosttyNative.KEY_ARROW_DOWN else GhosttyNative.KEY_ARROW_UP
             repeat(abs(lines)) { s.sendKey(GhosttyNative.KEY_ACTION_PRESS, key, 0) }

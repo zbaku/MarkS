@@ -3,7 +3,6 @@ package com.marks.terminal.ui
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -13,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -24,12 +22,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -95,10 +87,11 @@ fun ExtraKeysBar(
     modifier: Modifier = Modifier,
 ) {
     val animationsEnabled = rememberAnimationsEnabled()
+    val colors = MarksTheme.colors
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(MarksTheme.chrome),
+            .background(colors.chrome),
     ) {
         Column(
             modifier = Modifier
@@ -176,12 +169,13 @@ private fun ExtraKeyCap(
         animationSpec = if (animationsEnabled) tween(MarksTheme.extraKeyPressDurationMs) else snap(),
         label = "extraKeyScale",
     )
+    val colors = MarksTheme.colors
     val bg = when {
-        active -> MarksTheme.accent
-        pressed -> MarksTheme.keyPress
-        else -> MarksTheme.key
+        active -> colors.accent
+        pressed -> colors.keyPress
+        else -> colors.key
     }
-    val fg = if (active) MarksTheme.terminal else MarksTheme.keyLabel
+    val fg = if (active) colors.onAccent else colors.keyLabel
 
     Box(
         contentAlignment = Alignment.Center,
@@ -191,7 +185,7 @@ private fun ExtraKeyCap(
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(MarksTheme.shape)
+            .clip(colors.shape)
             .background(bg)
             .pointerInput(spec, vibrationEnabled) {
                 detectTapGestures(
@@ -220,7 +214,11 @@ private fun ExtraKeyCap(
             },
     ) {
         when (spec.label) {
-            "↑", "↓", "←", "→", "⇆" -> KeyVectorIcon(spec.label, fg)
+            "↑" -> MarksVectorIcon(MarksIconKind.ArrowUp, tint = fg, size = 15.dp, strokeWidthDp = 1.9f)
+            "↓" -> MarksVectorIcon(MarksIconKind.ArrowDown, tint = fg, size = 15.dp, strokeWidthDp = 1.9f)
+            "←" -> MarksVectorIcon(MarksIconKind.ArrowLeft, tint = fg, size = 15.dp, strokeWidthDp = 1.9f)
+            "→" -> MarksVectorIcon(MarksIconKind.ArrowRight, tint = fg, size = 15.dp, strokeWidthDp = 1.9f)
+            "⇆" -> MarksVectorIcon(MarksIconKind.TabSwap, tint = fg, size = 15.dp, strokeWidthDp = 1.9f)
             else -> Text(
                 text = spec.label,
                 color = fg,
@@ -231,40 +229,5 @@ private fun ExtraKeyCap(
                 softWrap = false,
             )
         }
-    }
-}
-
-@Composable
-private fun KeyVectorIcon(symbol: String, color: Color) {
-    Canvas(modifier = Modifier.size(15.dp)) {
-        val u = size.width / 24f
-        val v = size.height / 24f
-        val stroke = Stroke(width = 1.9f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val p = Path()
-        when (symbol) {
-            "↑" -> {
-                p.moveTo(12f * u, 19f * v); p.lineTo(12f * u, 5f * v)
-                p.moveTo(6f * u, 11f * v); p.lineTo(12f * u, 5f * v); p.lineTo(18f * u, 11f * v)
-            }
-            "↓" -> {
-                p.moveTo(12f * u, 5f * v); p.lineTo(12f * u, 19f * v)
-                p.moveTo(18f * u, 13f * v); p.lineTo(12f * u, 19f * v); p.lineTo(6f * u, 13f * v)
-            }
-            "←" -> {
-                p.moveTo(19f * u, 12f * v); p.lineTo(5f * u, 12f * v)
-                p.moveTo(11f * u, 6f * v); p.lineTo(5f * u, 12f * v); p.lineTo(11f * u, 18f * v)
-            }
-            "→" -> {
-                p.moveTo(5f * u, 12f * v); p.lineTo(19f * u, 12f * v)
-                p.moveTo(13f * u, 6f * v); p.lineTo(19f * u, 12f * v); p.lineTo(13f * u, 18f * v)
-            }
-            "⇆" -> {
-                p.moveTo(4f * u, 8f * v); p.lineTo(19f * u, 8f * v)
-                p.moveTo(15f * u, 4f * v); p.lineTo(19f * u, 8f * v); p.lineTo(15f * u, 12f * v)
-                p.moveTo(20f * u, 16f * v); p.lineTo(5f * u, 16f * v)
-                p.moveTo(9f * u, 12f * v); p.lineTo(5f * u, 16f * v); p.lineTo(9f * u, 20f * v)
-            }
-        }
-        drawPath(p, color = color, style = stroke)
     }
 }

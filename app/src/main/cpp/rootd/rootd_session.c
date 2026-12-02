@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -106,6 +107,15 @@ static void append_unique_pid(pid_t *list, int *count, int max_count, pid_t p) {
     list[(*count)++] = p;
 }
 
+static bool proc_in_container_mnt_ns(pid_t pid) {
+    if (pid <= 1 || g_mnt_ns_fd < 0) return false;
+    struct stat ns_container, ns_peer;
+    char pns[64];
+    snprintf(pns, sizeof(pns), "/proc/%d/ns/mnt", (int)pid);
+    if (fstat(g_mnt_ns_fd, &ns_container) != 0 || stat(pns, &ns_peer) != 0) return false;
+    return ns_container.st_dev == ns_peer.st_dev && ns_container.st_ino == ns_peer.st_ino;
+}
+
 static bool proc_has_env_marker(pid_t pid, const char *needle, size_t nlen) {
     char p[64];
     snprintf(p, sizeof(p), "/proc/%d/environ", (int)pid);
@@ -128,7 +138,7 @@ static bool proc_has_env_marker(pid_t pid, const char *needle, size_t nlen) {
 static void collect_tree_pids(pid_t root_pid, const char *uuid, pid_t *list, int *count, int max_count) {
     if (*count >= max_count) return;
     if (root_pid > 1) append_unique_pid(list, count, max_count, root_pid);
-    if (uuid && uuid[0]) {
+    if (uuid && uuid[0] && g_mnt_ns_fd >= 0) {
         char needle[96];
         int nl = snprintf(needle, sizeof(needle), "MARKS_SESSION_UUID=%s", uuid);
         DIR *ed = opendir("/proc");
@@ -137,7 +147,9 @@ static void collect_tree_pids(pid_t root_pid, const char *uuid, pid_t *list, int
             while ((ede = readdir(ed)) != NULL && *count < max_count) {
                 if (!isdigit((unsigned char)ede->d_name[0])) continue;
                 pid_t p = (pid_t)atoi(ede->d_name);
-                if (proc_has_env_marker(p, needle, (size_t)nl)) append_unique_pid(list, count, max_count, p);
+                if (proc_in_container_mnt_ns(p) && proc_has_env_marker(p, needle, (size_t)nl)) {
+                    append_unique_pid(list, count, max_count, p);
+                }
             }
             closedir(ed);
         }
@@ -179,10 +191,6 @@ void rootd_kill_session_tree(pid_t root_pid, const char *uuid) {
         if (root_pid > 1) kill(-root_pid, SIGKILL);
         for (int i = count - 1; i >= 0; i--) kill(pids[i], SIGKILL);
     }
-}
-
-void rootd_kill_process_tree(pid_t root_pid) {
-    rootd_kill_session_tree(root_pid, NULL);
 }
 
 static bool query_worker_status(const char *sock_path, rootd_session_ref_t *out) {
@@ -396,9 +404,11 @@ int rootd_session_kill(int id) {
         char resp[32];
         rootd_read_line_fd(wfd, resp, sizeof(resp));
         close(wfd);
-    } else if (s->shell_pid > 1) {
+    } else if (s->alive && s->shell_pid > 1) {
         rootd_kill_session_tree(s->shell_pid, s->uuid);
         if (s->worker_pid > 1) kill(s->worker_pid, SIGKILL);
+    } else if (s->uuid[0]) {
+        rootd_kill_session_tree(-1, s->uuid);
     }
     unlink(s->sock_path);
     s->active = false;
@@ -410,13 +420,4 @@ void rootd_session_kill_all(void) {
     for (int i = 0; i < ROOTD_MAX_SESSIONS; i++) {
         if (g_sessions[i].active) rootd_session_kill(g_sessions[i].id);
     }
-}
-
-int rootd_session_count_alive(void) {
-    rootd_sessions_refresh_all();
-    int n = 0;
-    for (int i = 0; i < ROOTD_MAX_SESSIONS; i++) {
-        if (g_sessions[i].active && g_sessions[i].alive) n++;
-    }
-    return n;
 }

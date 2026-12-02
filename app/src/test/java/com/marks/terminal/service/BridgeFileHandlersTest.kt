@@ -7,10 +7,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
 class BridgeFileHandlersTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
@@ -60,5 +65,97 @@ class BridgeFileHandlersTest {
         assertTrue(BridgeFileHandlers.isUnauthorizedPrivatePath("/system/build.prop"))
         assertFalse(BridgeFileHandlers.isUnauthorizedPrivatePath("/sdcard/Download/report.pdf"))
         assertFalse(BridgeFileHandlers.isUnauthorizedPrivatePath("content://com.android.providers.downloads.documents/document/42"))
+    }
+
+    @Test
+    fun stageFileForProvider_stagesExternalFilesIntoSharedCacheAndKeepsAlreadySharedFilesInPlace() {
+        val externalDir = tempFolder.newFolder("external")
+        val sharedFiles = tempFolder.newFolder("files_shared")
+        val sharedCache = tempFolder.newFolder("cache_shared")
+
+        val extFile = File(externalDir, "report 1.pdf").apply { writeText("pdf-body") }
+        val staged = BridgeFileHandlers.stageFileForProvider(
+            file = extFile,
+            allowedDirs = listOf(sharedFiles, sharedCache),
+            stageDir = sharedCache,
+            nowMs = 1234L,
+        )
+        assertEquals(sharedCache.canonicalFile, staged.parentFile?.canonicalFile)
+        assertEquals("1234-report 1.pdf", staged.name)
+        assertEquals("pdf-body", staged.readText())
+
+        val inShared = File(sharedFiles, "clip.png").apply { writeText("png-body") }
+        val kept = BridgeFileHandlers.stageFileForProvider(
+            file = inShared,
+            allowedDirs = listOf(sharedFiles, sharedCache),
+            stageDir = sharedCache,
+            nowMs = 5678L,
+        )
+        assertEquals(inShared.canonicalPath, kept.canonicalPath)
+    }
+
+    @Test
+    fun pickViaSaf_failsFastWhenHostNotInForeground() {
+        val launched = java.util.concurrent.atomic.AtomicBoolean(false)
+        BridgeFileHandlers.registerSafHost(object : SafHost {
+            override fun isForegroundForSaf(): Boolean = false
+            override fun launchSafOpen(multiple: Boolean, mimeTypes: Array<String>, onResult: (List<android.net.Uri>) -> Unit) {
+                launched.set(true)
+                onResult(emptyList())
+            }
+            override fun launchSafTree(onResult: (List<android.net.Uri>) -> Unit) { launched.set(true); onResult(emptyList()) }
+            override fun launchSafCreate(suggestedName: String, mimeType: String, onResult: (List<android.net.Uri>) -> Unit) {
+                launched.set(true); onResult(emptyList())
+            }
+        })
+        try {
+            val err = runCatching { BridgeFileHandlers.pickViaSaf(emptyList(), timeoutMs = 1_000L) }.exceptionOrNull()
+            assertTrue("Expected ERR_UI_BACKGROUND, got $err", err?.message?.contains("ERR_UI_BACKGROUND") == true)
+            assertFalse("SAF launcher must not run while backgrounded", launched.get())
+        } finally {
+            BridgeFileHandlers.registerSafHost(null)
+        }
+    }
+
+    @Test
+    fun pickViaSaf_rejectsConcurrentSecondRequestWithSingleFlight() {
+        val started = java.util.concurrent.CountDownLatch(1)
+        val releaseFirst = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+        BridgeFileHandlers.registerSafHost(object : SafHost {
+            override fun isForegroundForSaf(): Boolean = true
+            override fun launchSafOpen(multiple: Boolean, mimeTypes: Array<String>, onResult: (List<android.net.Uri>) -> Unit) {
+                started.countDown()
+                pool.execute {
+                    releaseFirst.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    onResult(listOf(android.net.Uri.parse("content://marks/doc/1")))
+                }
+            }
+            override fun launchSafTree(onResult: (List<android.net.Uri>) -> Unit) = onResult(emptyList())
+            override fun launchSafCreate(suggestedName: String, mimeType: String, onResult: (List<android.net.Uri>) -> Unit) = onResult(emptyList())
+        })
+        try {
+            val firstFuture = java.util.concurrent.CompletableFuture.supplyAsync {
+                BridgeFileHandlers.pickViaSaf(emptyList(), timeoutMs = 5_000L)
+            }
+            assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+            val secondErr = runCatching {
+                BridgeFileHandlers.pickViaSaf(emptyList(), timeoutMs = 1_000L)
+            }.exceptionOrNull()
+            assertTrue("Expected ERR_BUSY for concurrent pickViaSaf, got $secondErr", secondErr?.message?.contains("ERR_BUSY") == true)
+
+            releaseFirst.countDown()
+            assertEquals("content://marks/doc/1", firstFuture.get(5, java.util.concurrent.TimeUnit.SECONDS))
+
+            val nextErr = runCatching {
+                BridgeFileHandlers.pickViaSaf(emptyList(), timeoutMs = 1_000L)
+            }.exceptionOrNull()
+            assertEquals(null, nextErr)
+        } finally {
+            releaseFirst.countDown()
+            pool.shutdownNow()
+            BridgeFileHandlers.registerSafHost(null)
+        }
     }
 }

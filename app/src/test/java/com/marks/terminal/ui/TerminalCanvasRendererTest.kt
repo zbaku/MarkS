@@ -1,11 +1,15 @@
 package com.marks.terminal.ui
 
+import com.marks.terminal.ui.terminal.CursorEffectEvaluator
 import com.marks.terminal.ui.terminal.RowDirtyTracker
 import com.marks.terminal.ui.terminal.TerminalCanvasRenderer
 import com.marks.terminal.ui.terminal.WideGlyphWidthCache
+import com.marks.terminal.vt.CursorEffect
 import com.marks.terminal.vt.GhosttyNative
+import com.marks.terminal.vt.TerminalTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -195,5 +199,38 @@ class TerminalCanvasRendererTest {
         assertTrue(sync(rows = 6, version = 5L, dirty = 0, scrollOffset = 1, scrollTotal = 6, isAltScreen = true))
         assertEquals(6, tracker.rowDirty.size)
         for (r in 0 until 6) assertTrue(tracker.isDirty(r))
+    }
+
+    @Test
+    fun cursorEffectEvaluator_producesExpectedAlphaColorAndGlowAcrossAllEffects() {
+        val accent = TerminalTheme.MIDNIGHT.accent
+        val palette = TerminalTheme.MIDNIGHT.palette
+
+        val staticState = CursorEffectEvaluator.evaluate(CursorEffect.NONE, 1234L, accent, palette)
+        assertEquals(accent, staticState.colorArgb)
+        assertEquals(1f, staticState.alpha, 0.001f)
+        assertEquals(0f, staticState.glowRadiusDp, 0.001f)
+
+        val blinkOn = CursorEffectEvaluator.evaluate(CursorEffect.BLINK, 100L, accent, palette)
+        val blinkOff = CursorEffectEvaluator.evaluate(CursorEffect.BLINK, 700L, accent, palette)
+        assertEquals(1f, blinkOn.alpha, 0.001f)
+        assertEquals(0f, blinkOff.alpha, 0.001f)
+
+        val breathePeak = CursorEffectEvaluator.evaluate(CursorEffect.BREATHE, 0L, accent, palette)
+        val breatheTrough = CursorEffectEvaluator.evaluate(CursorEffect.BREATHE, 1200L, accent, palette)
+        assertEquals(1f, breathePeak.alpha, 0.001f)
+        assertEquals(0.2f, breatheTrough.alpha, 0.001f)
+
+        val glowMin = CursorEffectEvaluator.evaluate(CursorEffect.GLOW, 0L, accent, palette)
+        val glowMax = CursorEffectEvaluator.evaluate(CursorEffect.GLOW, 1800L, accent, palette)
+        assertEquals(1f, glowMin.glowRadiusDp, 0.001f)
+        assertEquals(14f, glowMax.glowRadiusDp, 0.001f)
+
+        val rainbow0 = CursorEffectEvaluator.evaluate(CursorEffect.RAINBOW, 0L, accent, palette)
+        val rainbowMid = CursorEffectEvaluator.evaluate(CursorEffect.RAINBOW, 3500L, accent, palette)
+        assertEquals(palette[9], rainbow0.colorArgb)
+        assertEquals(palette[14], rainbowMid.colorArgb)
+        assertNotEquals(rainbow0.colorArgb, rainbowMid.colorArgb)
+        assertEquals(10f, rainbow0.glowRadiusDp, 0.001f)
     }
 }

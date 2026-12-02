@@ -6,6 +6,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -33,6 +36,7 @@ import com.marks.terminal.ui.TerminalScreen
 class MainActivity : ComponentActivity(), SafHost {
     private var incomingIntent by mutableStateOf<Intent?>(null)
     private var activeAppState: TerminalAppState? = null
+    private var splashPreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
     @Volatile
     private var pendingSafCallback: ((List<Uri>) -> Unit)? = null
 
@@ -56,7 +60,7 @@ class MainActivity : ComponentActivity(), SafHost {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(0xFF0E0F12.toInt()),
+            navigationBarStyle = SystemBarStyle.dark(0xFF000000.toInt()),
         )
         super.onCreate(savedInstanceState)
 
@@ -68,22 +72,21 @@ class MainActivity : ComponentActivity(), SafHost {
 
         BridgeFileHandlers.registerSafHost(this)
         incomingIntent = intent
+        val launchStartedMs = SystemClock.uptimeMillis()
         val composeView = ComposeView(this).apply {
             (this as AbstractComposeView).consumeWindowInsets = false
             setContent {
                 val scope = rememberCoroutineScope()
-                var drawerOpen by remember { mutableStateOf(false) }
                 val appState = remember {
                     TerminalAppState(
                         context = this@MainActivity,
                         scope = scope,
-                        onDrawerToggle = { open -> drawerOpen = open },
                     )
                 }
                 activeAppState = appState
 
                 DisposableEffect(appState) {
-                    appState.startOrReconnect(resetKind = null)
+                    appState.startOrReconnect(resetContainer = false)
                     onDispose {
                         activeAppState = null
                         appState.dispose()
@@ -97,17 +100,62 @@ class MainActivity : ComponentActivity(), SafHost {
                     }
                 }
 
-                TerminalScreen(
-                    state = appState,
-                    drawerOpen = drawerOpen,
-                    onDrawerOpenChange = { drawerOpen = it },
-                )
+                LaunchedEffect(appState.themeAppearance) {
+                    val ap = appState.themeAppearance
+                    val navScrim = ap.effectiveBackground
+                    if (ap.tokens.isLight) {
+                        enableEdgeToEdge(
+                            statusBarStyle = SystemBarStyle.light(
+                                android.graphics.Color.TRANSPARENT,
+                                android.graphics.Color.TRANSPARENT,
+                            ),
+                            navigationBarStyle = SystemBarStyle.light(navScrim, navScrim),
+                        )
+                    } else {
+                        enableEdgeToEdge(
+                            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+                            navigationBarStyle = SystemBarStyle.dark(navScrim),
+                        )
+                    }
+                    window.decorView.setBackgroundColor(ap.effectiveBackground)
+                }
+
+                TerminalScreen(state = appState)
             }
         }
         setContentView(composeView)
+
+        val contentView = findViewById<View>(android.R.id.content)
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                val st = activeAppState
+                val elapsed = SystemClock.uptimeMillis() - launchStartedMs
+                val release = (st != null && (st.isReady || st.bootError != null || st.isHeavyBootWork || st.debugBootPreview != null)) ||
+                    elapsed >= SPLASH_HOLD_MAX_MS
+                if (release) {
+                    contentView.viewTreeObserver.removeOnPreDrawListener(this)
+                    if (splashPreDrawListener === this) splashPreDrawListener = null
+                    return true
+                }
+                return false
+            }
+        }
+        splashPreDrawListener = listener
+        contentView.viewTreeObserver.addOnPreDrawListener(listener)
+        contentView.postDelayed({
+            if (splashPreDrawListener === listener) {
+                contentView.viewTreeObserver.takeIf { it.isAlive }?.removeOnPreDrawListener(listener)
+                splashPreDrawListener = null
+                contentView.invalidate()
+            }
+        }, SPLASH_HOLD_MAX_MS + 20L)
     }
 
     override fun onDestroy() {
+        splashPreDrawListener?.let { listener ->
+            findViewById<View>(android.R.id.content)?.viewTreeObserver?.takeIf { it.isAlive }?.removeOnPreDrawListener(listener)
+            splashPreDrawListener = null
+        }
         BridgeFileHandlers.registerSafHost(null)
         consumeSaf(emptyList())
         super.onDestroy()
@@ -120,7 +168,7 @@ class MainActivity : ComponentActivity(), SafHost {
 
     override fun onStop() {
         super.onStop()
-        activeAppState?.saveAllSnapshotsAsync()
+        activeAppState?.saveAllSnapshotsForStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -128,6 +176,9 @@ class MainActivity : ComponentActivity(), SafHost {
         setIntent(intent)
         incomingIntent = intent
     }
+
+    override fun isForegroundForSaf(): Boolean =
+        lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && !isFinishing && !isDestroyed
 
     override fun launchSafOpen(multiple: Boolean, mimeTypes: Array<String>, onResult: (List<Uri>) -> Unit) = runSaf(onResult) {
         if (multiple) safOpenMulti.launch(mimeTypes) else safOpenSingle.launch(mimeTypes)
@@ -156,13 +207,16 @@ class MainActivity : ComponentActivity(), SafHost {
         BridgeFileHandlers.handleIncomingShareIntent(this, intent) { msg -> appState.showToast(msg) }
         val targetSessionId = intent.getIntExtra(EXTRA_SESSION_ID, -1)
         if (targetSessionId > 0) appState.focusSessionById(targetSessionId)
-        val debugView = intent.getStringExtra(EXTRA_DEBUG_VIEW)
-        if (!debugView.isNullOrBlank()) appState.applyDebugView(debugView)
-        val debugAction = intent.getStringExtra(EXTRA_DEBUG_ACTION)
-        if (!debugAction.isNullOrBlank()) appState.queueDebugAction(debugAction)
+        if (BuildConfig.DEBUG) {
+            val debugView = intent.getStringExtra(EXTRA_DEBUG_VIEW)
+            if (!debugView.isNullOrBlank()) appState.applyDebugView(debugView)
+            val debugAction = intent.getStringExtra(EXTRA_DEBUG_ACTION)
+            if (!debugAction.isNullOrBlank()) appState.queueDebugAction(debugAction)
+        }
     }
 
     companion object {
+        private const val SPLASH_HOLD_MAX_MS = 850L
         const val EXTRA_SESSION_ID = "session_id"
         const val EXTRA_DEBUG_VIEW = "debug_view"
         const val EXTRA_DEBUG_ACTION = "debug_action"

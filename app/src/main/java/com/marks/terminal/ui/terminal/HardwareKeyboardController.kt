@@ -7,12 +7,11 @@ import com.marks.terminal.vt.GhosttyNative
 
 /**
  * Translates USB/Bluetooth hardware keyboards and ExtraKeysBar actions into
- * Ghostty key/text actions, intercepting Ctrl+Shift+F and Shift+End without duplicate dispatch.
+ * Ghostty key/text actions, intercepting Shift+End without duplicate dispatch.
  */
 class HardwareKeyboardController(
     private val sendKey: (action: Int, ghosttyKey: Int, mods: Int, unshiftedCp: Int, utf8: String?) -> Boolean,
     private val sendText: (text: String) -> Unit,
-    private val onOpenSearch: () -> Unit,
     private val onJumpToBottom: () -> Unit,
     private val getStickyMods: () -> Int,
     private val clearStickyMods: () -> Unit,
@@ -48,16 +47,6 @@ class HardwareKeyboardController(
 
         val stickyMods = getStickyMods()
         val effectiveMods = mapMetaMods(metaState) or stickyMods
-
-        // Ctrl+Shift+F opens incremental terminal search
-        if (keyCode == KeyEvent.KEYCODE_F &&
-            (effectiveMods and GhosttyNative.MOD_CTRL) != 0 &&
-            (effectiveMods and GhosttyNative.MOD_SHIFT) != 0
-        ) {
-            if (stickyMods != 0) clearStickyMods()
-            onOpenSearch()
-            return true
-        }
 
         // Shift+End jumps to bottom of scrollback
         if (keyCode == KeyEvent.KEYCODE_MOVE_END && (effectiveMods and GhosttyNative.MOD_SHIFT) != 0) {

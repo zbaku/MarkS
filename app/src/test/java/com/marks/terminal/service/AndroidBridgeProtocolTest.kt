@@ -225,4 +225,56 @@ class AndroidBridgeProtocolTest {
         assertEquals("B", fB.get(3, TimeUnit.SECONDS))
         pool.shutdownNow()
     }
+
+    @Test
+    fun idempotencyCacheSeparatesSameRequestIdByOperationAndTimesOutSlowFollowers() {
+        val cache = BridgeIdempotencyCache(defaultWaitTimeoutMs = 50L)
+
+        // Same request_id under different operations MUST NOT collide.
+        val clipOut = cache.getOrExecute("clip_set", "shared-id-1") {
+            BridgeHandlerOutcome(BridgeResponse(request_id = "shared-id-1", ok = true, message = "clip-ok"))
+        }
+        val openCalls = AtomicInteger(0)
+        val openOut = cache.getOrExecute("open", "shared-id-1") {
+            openCalls.incrementAndGet()
+            BridgeHandlerOutcome(BridgeResponse(request_id = "shared-id-1", ok = true, message = "open-ok"))
+        }
+        assertEquals("clip-ok", clipOut.response.message)
+        assertEquals("open-ok", openOut.response.message)
+        assertEquals(1, openCalls.get())
+
+        // Follower waiting on a stalled leader times out cleanly instead of hanging indefinitely.
+        val leaderStarted = CountDownLatch(1)
+        val releaseLeader = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        val leader = pool.submit<BridgeHandlerOutcome> {
+            cache.getOrExecute("file_copy", "slow-1", waitTimeoutMs = 5_000L) {
+                leaderStarted.countDown()
+                releaseLeader.await(5, TimeUnit.SECONDS)
+                BridgeHandlerOutcome(BridgeResponse(request_id = "slow-1", ok = true, message = "done"))
+            }
+        }
+        assertTrue(leaderStarted.await(2, TimeUnit.SECONDS))
+        val followerErr = runCatching {
+            cache.getOrExecute("file_copy", "slow-1", waitTimeoutMs = 40L) {
+                BridgeHandlerOutcome(BridgeResponse(request_id = "slow-1", ok = true))
+            }
+        }.exceptionOrNull()
+        assertTrue(followerErr is BridgeProtocolException)
+        assertEquals("ERR_TIMEOUT", (followerErr as BridgeProtocolException).errorCode)
+        releaseLeader.countDown()
+        assertEquals("done", leader.get(3, TimeUnit.SECONDS).response.message)
+        pool.shutdownNow()
+
+        // Oversized response binary payload is rejected by writeResponseFrame.
+        val oversized = ByteArray(AndroidBridgeProtocol.MAX_BINARY_BYTES + 1)
+        val writeErr = runCatching {
+            AndroidBridgeProtocol.writeResponseFrame(
+                ByteArrayOutputStream(),
+                BridgeHandlerOutcome(BridgeResponse(ok = true), oversized),
+            )
+        }.exceptionOrNull()
+        assertTrue(writeErr is BridgeProtocolException)
+        assertEquals("ERR_PAYLOAD_TOO_LARGE", (writeErr as BridgeProtocolException).errorCode)
+    }
 }

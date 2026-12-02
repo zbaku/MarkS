@@ -23,6 +23,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -152,18 +153,62 @@ object BridgeClipboardAndInfo {
         }
     }
 
+    internal const val MAX_DECODE_PIXELS = 16_000_000L
+    private val PNG_SIGNATURE = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+
+    internal fun isStrictPngHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < PNG_SIGNATURE.size) return false
+        for (i in PNG_SIGNATURE.indices) {
+            if (bytes[i] != PNG_SIGNATURE[i]) return false
+        }
+        return true
+    }
+
+    internal fun isImageDimensionsWithinCap(
+        width: Int,
+        height: Int,
+        maxPixels: Long = MAX_DECODE_PIXELS,
+    ): Boolean {
+        if (width <= 0 || height <= 0 || maxPixels <= 0L) return false
+        return width.toLong() <= maxPixels / height.toLong()
+    }
+
+    internal fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray? {
+        if (maxBytes < 0) return null
+        val out = ByteArrayOutputStream(minOf(maxBytes, 8192).coerceAtLeast(0))
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (n == 0) continue
+            if (total > maxBytes - n) return null
+            out.write(buf, 0, n)
+            total += n
+        }
+        return out.toByteArray()
+    }
+
     private fun readUriAsPng(context: Context, uri: android.net.Uri): ByteArray? {
         return runCatching {
-            val raw = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-            if (raw.size >= 8 && raw[0] == 0x89.toByte() && raw[1] == 0x50.toByte() && raw[2] == 0x4E.toByte()) {
+            val raw = context.contentResolver.openInputStream(uri)?.use {
+                readBoundedBytes(it, AndroidBridgeProtocol.MAX_BINARY_BYTES)
+            } ?: return null
+            if (isStrictPngHeader(raw)) {
                 return if (raw.size <= AndroidBridgeProtocol.MAX_BINARY_BYTES) raw else null
             }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+            if (!isImageDimensionsWithinCap(bounds.outWidth, bounds.outHeight)) return null
             val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return null
-            val out = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-            bmp.recycle()
-            val png = out.toByteArray()
-            if (png.size <= AndroidBridgeProtocol.MAX_BINARY_BYTES) png else null
+            try {
+                val out = ByteArrayOutputStream()
+                if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
+                val png = out.toByteArray()
+                if (png.size <= AndroidBridgeProtocol.MAX_BINARY_BYTES) png else null
+            } finally {
+                bmp.recycle()
+            }
         }.getOrNull()
     }
 

@@ -1,0 +1,18 @@
+=== LOGS_DRILL_START ===
+BRIDGE_READY=true PRIMARY_ID=9
+APP_HAS_DRILL=true IO_HAS_DRILL=true REDACTED_SECRETS=true
+IO_ON=pty_raw_io=on PTY_CAPTURED=true PTY_SIZE=774
+STATUS_OK=true TAIL_OK=true DOCTOR_OK=true OFF_OK=true
+PTY_AFTER_CLEAR=0 CRASH_COUNT=0 STALL_COUNT=0
+--- STATUS ---
+logs_dir=/data/user/0/com.marks.terminal/files/logs
+raw_pty_recording=on
+crash_count=0 stall_count=0
+file app.log size=1725B
+file io.log size=65297B
+file pty-io-s9.log size=774B
+file security-audit.log size=850B
+pty_session s9 rx=3670491 tx=3199 err=0 slow=0 max_write_us=516 errno=0
+--- DOCTOR_LOGS ---
+  logs=crash=0 stall=0 app=1725B io=65297B audit=850B pty_raw=on(774B) pty_rx=3670491B pty_tx=3199B pty_err=0 pty_slow=0 dropped=0
+LOGS_DRILL=PASS

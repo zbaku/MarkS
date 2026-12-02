@@ -2,10 +2,16 @@ package com.marks.terminal.service
 
 import android.content.Context
 import android.system.Os
+import android.util.Log
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 enum class ProxyScope { TEMPORARY, SESSION, PERSISTENT }
@@ -53,59 +59,108 @@ class ProxyEnvironmentManager(
         envOutputFile = File(context.filesDir, "run/net/proxy.env"),
     )
 
+    private val stateLock = Any()
+
     @Volatile
     private var temporaryConfig: ProxyConfig? = null
     private val sessionConfigs = ConcurrentHashMap<String, ProxyConfig>()
 
-    fun effectiveConfig(sessionId: String? = null): Pair<ProxyScope?, ProxyConfig> {
+    private fun normalizeSessionId(sessionId: String?): String =
+        sessionId?.trim()?.takeIf { it.isNotEmpty() } ?: "default"
+
+    fun effectiveConfig(sessionId: String? = null): Pair<ProxyScope?, ProxyConfig> = synchronized(stateLock) {
+        effectiveConfigLocked(sessionId)
+    }
+
+    private fun effectiveConfigLocked(sessionId: String?): Pair<ProxyScope?, ProxyConfig> {
         val persistent = store.loadPersistent()
-        val session = if (!sessionId.isNullOrBlank()) sessionConfigs[sessionId] else null
+        val session = sessionConfigs[normalizeSessionId(sessionId)]
         return resolveEffective(temporaryConfig, session, persistent)
     }
 
+    fun syncEffectiveEnv(sessionId: String? = null): Boolean = synchronized(stateLock) {
+        syncEnvFileLocked(effectiveConfigLocked(sessionId).second)
+    }
+
+    @Volatile
+    var lastEnvSyncOk: Boolean = true
+        private set
+
+    @Volatile
+    var lastEnvSyncError: String? = null
+        private set
+
     fun setProxy(scope: ProxyScope, config: ProxyConfig, sessionId: String? = null) {
-        when (scope) {
-            ProxyScope.TEMPORARY -> temporaryConfig = if (config.isEmpty) null else config
-            ProxyScope.SESSION -> {
-                val sid = sessionId?.ifBlank { "default" } ?: "default"
-                if (config.isEmpty) sessionConfigs.remove(sid) else sessionConfigs[sid] = config
+        synchronized(stateLock) {
+            val sid = normalizeSessionId(sessionId)
+            val prevPersistent = store.loadPersistent()
+            val prevTemp = temporaryConfig
+            val prevSession = sessionConfigs[sid]
+
+            val nextTemp = if (scope == ProxyScope.TEMPORARY) {
+                if (config.isEmpty) null else config
+            } else {
+                prevTemp
             }
-            ProxyScope.PERSISTENT -> {
+            val nextSession = if (scope == ProxyScope.SESSION) {
+                if (config.isEmpty) null else config
+            } else {
+                prevSession
+            }
+            val nextPersistent = if (scope == ProxyScope.PERSISTENT) config else prevPersistent
+
+            val nextEffective = resolveEffective(nextTemp, nextSession, nextPersistent).second
+            if (!syncEnvFileLocked(nextEffective)) {
+                throw IllegalStateException("Failed to sync proxy env file: ${lastEnvSyncError ?: "unknown error"}")
+            }
+
+            if (scope == ProxyScope.PERSISTENT) {
                 store.savePersistent(config)
-                syncEnvFile(config)
+            }
+            temporaryConfig = nextTemp
+            if (scope == ProxyScope.SESSION) {
+                if (nextSession == null) sessionConfigs.remove(sid) else sessionConfigs[sid] = nextSession
             }
         }
     }
 
     fun clearScope(scope: ProxyScope?, sessionId: String? = null) {
-        when (scope) {
-            ProxyScope.TEMPORARY -> temporaryConfig = null
-            ProxyScope.SESSION -> sessionConfigs.remove(sessionId?.ifBlank { "default" } ?: "default")
-            ProxyScope.PERSISTENT -> {
-                store.savePersistent(ProxyConfig())
-                syncEnvFile(ProxyConfig())
+        synchronized(stateLock) {
+            val sid = normalizeSessionId(sessionId)
+            val empty = ProxyConfig()
+            val nextTemp = if (scope == ProxyScope.TEMPORARY || scope == null) null else temporaryConfig
+            val nextSession = if (scope == ProxyScope.SESSION || scope == null) null else sessionConfigs[sid]
+            val nextPersistent = if (scope == ProxyScope.PERSISTENT || scope == null) empty else store.loadPersistent()
+            val nextEffective = resolveEffective(nextTemp, nextSession, nextPersistent).second
+            if (!syncEnvFileLocked(nextEffective)) {
+                throw IllegalStateException("Failed to clear proxy env file: ${lastEnvSyncError ?: "unknown error"}")
             }
-            null -> {
-                temporaryConfig = null
-                sessionConfigs.clear()
-                store.savePersistent(ProxyConfig())
-                syncEnvFile(ProxyConfig())
+            when (scope) {
+                ProxyScope.TEMPORARY -> temporaryConfig = null
+                ProxyScope.SESSION -> sessionConfigs.remove(sid)
+                ProxyScope.PERSISTENT -> store.savePersistent(empty)
+                null -> {
+                    temporaryConfig = null
+                    sessionConfigs.clear()
+                    store.savePersistent(empty)
+                }
             }
         }
     }
 
-    fun handleCli(args: List<String>, sessionId: String? = null): String {
+    fun handleCli(args: List<String>, sessionId: String? = null): String = synchronized(stateLock) {
+        val sid = normalizeSessionId(sessionId)
         val first = args.firstOrNull() ?: "status"
         if (first == "status" || first == "--status") {
             require(args.size <= 1) { "unexpected argument: ${args[1]}" }
-            return formatRedactedStatus(sessionId)
+            return@synchronized formatRedactedStatus(sid)
         }
         if (first == "--export") {
             require(args.size <= 1) { "unexpected argument: ${args[1]}" }
-            return formatShellExports(effectiveConfig(sessionId).second)
+            return@synchronized formatShellExports(effectiveConfigLocked(sid).second)
         }
         if (first == "--unset" || first == "unset") {
-            return handleUnsetCli(args.drop(1), sessionId)
+            return@synchronized handleUnsetCli(args.drop(1), sid)
         }
         val setArgs = when {
             first == "set" -> args.drop(1)
@@ -116,12 +171,12 @@ class ProxyEnvironmentManager(
         val scope = parsedScope ?: ProxyScope.PERSISTENT
         val current = when (scope) {
             ProxyScope.TEMPORARY -> temporaryConfig ?: ProxyConfig()
-            ProxyScope.SESSION -> sessionConfigs[sessionId?.ifBlank { "default" } ?: "default"] ?: ProxyConfig()
+            ProxyScope.SESSION -> sessionConfigs[sid] ?: ProxyConfig()
             ProxyScope.PERSISTENT -> store.loadPersistent()
         }
         val updated = parseSetArgs(setArgs, current)
-        setProxy(scope, updated, sessionId)
-        return formatRedactedStatus(sessionId)
+        setProxy(scope, updated, sid)
+        formatRedactedStatus(sid)
     }
 
     private fun handleUnsetCli(rest: List<String>, sessionId: String?): String {
@@ -247,19 +302,48 @@ class ProxyEnvironmentManager(
         return trimmed
     }
 
-    private fun syncEnvFile(config: ProxyConfig) {
-        val target = envOutputFile ?: return
-        target.parentFile?.mkdirs()
+    private fun syncEnvFileLocked(config: ProxyConfig): Boolean {
+        val target = envOutputFile ?: return true
         val body = formatShellExports(config)
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        runCatching {
-            tmp.writeText(body)
+        val tmp = File(target.parentFile, ".${target.name}.${UUID.randomUUID()}.tmp")
+        return runCatching {
+            target.parentFile?.let { parent ->
+                if (!parent.exists() && !parent.mkdirs() && !parent.exists()) {
+                    throw IllegalStateException("Failed to create proxy env directory: ${parent.absolutePath}")
+                }
+            }
+            FileOutputStream(tmp).use { fos ->
+                fos.write(body.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
             runCatching { Os.chmod(tmp.absolutePath, 384) } // 0600
-            if (!tmp.renameTo(target)) { target.writeText(body); tmp.delete() }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            runCatching { Os.chmod(target.absolutePath, 384) } // 0600
+            lastEnvSyncOk = true
+            lastEnvSyncError = null
+            true
+        }.getOrElse { err ->
+            runCatching { tmp.delete() }
+            lastEnvSyncOk = false
+            lastEnvSyncError = err.message ?: err.javaClass.simpleName
+            MarksLog.w(TAG, "Failed to sync proxy env to ${target.absolutePath}", err)
+            MarksDiagnostics.recordIoEvent("PROXY", "sync_failed path=${target.absolutePath} err=$lastEnvSyncError")
+            false
         }
     }
 
     companion object {
+        private const val TAG = "ProxyEnvManager"
         private val CRED_REGEX = Regex("([a-zA-Z0-9+.-]+://)([^/@\\s]+)@")
         private val PROXY_URL_REGEX = Regex("^(?i)(https?|socks4a?|socks5h?)://([^/\\s]+)(?:/.*)?$")
 

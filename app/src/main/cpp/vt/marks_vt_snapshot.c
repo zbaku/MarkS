@@ -211,16 +211,22 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeUpdateAndPackSnapshot(
                 }
             }
 
-            GhosttyColorRgb bg_rgb, fg_rgb;
-            uint32_t bg_argb = default_bg, fg_argb = default_fg;
-            if (ghostty_render_state_row_cells_get(s->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg_rgb) == GHOSTTY_SUCCESS) bg_argb = rgb_to_argb(bg_rgb);
-            if (ghostty_render_state_row_cells_get(s->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg_rgb) == GHOSTTY_SUCCESS) fg_argb = rgb_to_argb(fg_rgb);
-
             GhosttyStyle style = {0};
             bool has_styling = false, selected = false;
             ghostty_render_state_row_cells_get(s->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING, &has_styling);
             if (has_styling) ghostty_render_state_row_cells_get(s->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style);
             ghostty_render_state_row_cells_get(s->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_SELECTED, &selected);
+
+            GhosttyColorRgb bg_rgb, fg_rgb;
+            uint32_t bg_argb = default_bg, fg_argb = default_fg;
+            if (ghostty_render_state_row_cells_get(s->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR, &bg_rgb) == GHOSTTY_SUCCESS) bg_argb = rgb_to_argb(bg_rgb);
+            if (ghostty_render_state_row_cells_get(s->row_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR, &fg_rgb) == GHOSTTY_SUCCESS) fg_argb = rgb_to_argb(fg_rgb);
+            if (has_styling &&
+                (style.flags & GHOSTTY_STYLE_FLAG_BOLD) != 0 &&
+                style.fg_color.tag == GHOSTTY_STYLE_COLOR_PALETTE &&
+                style.fg_color.value.palette < 8u) {
+                fg_argb = rgb_to_argb(colors.palette[style.fg_color.value.palette + 8u]);
+            }
 
             GhosttyCell raw_cell = 0;
             GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
@@ -299,10 +305,6 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeRestoreSnapshot(JNIEnv *env, jcla
     if (rc != GHOSTTY_SUCCESS || !restored) return JNI_FALSE;
 
     pthread_mutex_lock(&s->lock);
-    if (s->search) { ghostty_search_free(s->search); s->search = NULL; }
-    free(s->search_needle);
-    s->search_needle = NULL;
-    s->search_case_sensitive = false;
     ghostty_selection_gesture_reset(s->sel_gesture, s->terminal);
     ghostty_terminal_free(s->terminal);
     s->terminal = restored;

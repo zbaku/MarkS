@@ -259,4 +259,35 @@ class TerminalScrollbackManagerTest {
         assertNotNull(mgr.loadSnapshot(uuid))
         assertTrue(dir.listFiles().orEmpty().none { it.name.endsWith(".snap.tmp") })
     }
+
+    @Test
+    fun resolveSnapshotDims_prefersSessionThenRecordThenFallback() {
+        assertEquals(100 to 40, resolveSnapshotDims(100, 40, 80, 24, 60, 20))
+        assertEquals(80 to 24, resolveSnapshotDims(0, 0, 80, 24, 60, 20))
+        assertEquals(60 to 20, resolveSnapshotDims(0, 0, 0, -1, 60, 20))
+    }
+
+    @Test
+    fun distinctUuidsWithSpecialCharsNeverCollideOnSnapshotFiles() {
+        val dir = tempFolder.newFolder("snaps_uuid_collision")
+        val mgr = TerminalScrollbackManager(dir)
+        val canonicalUuid = "123e4567-e89b-12d3-a456-426614174000"
+
+        assertTrue(mgr.saveSnapshot(canonicalUuid, 80, 24, 1L, "canon".encodeToByteArray()))
+        assertTrue(mgr.saveSnapshot("a-b", 80, 24, 2L, "dash".encodeToByteArray()))
+        assertTrue(mgr.saveSnapshot("a_b", 80, 24, 3L, "under".encodeToByteArray()))
+        assertTrue(mgr.saveSnapshot("a/b", 80, 24, 4L, "slash".encodeToByteArray()))
+
+        assertTrue(File(dir, "$canonicalUuid.snap").isFile)
+        assertEquals("canon", mgr.loadSnapshot(canonicalUuid)?.payload?.decodeToString())
+        assertEquals("dash", mgr.loadSnapshot("a-b")?.payload?.decodeToString())
+        assertEquals("under", mgr.loadSnapshot("a_b")?.payload?.decodeToString())
+        assertEquals("slash", mgr.loadSnapshot("a/b")?.payload?.decodeToString())
+
+        mgr.pruneSnapshots(setOf("a-b", "a/b"))
+        assertNotNull(mgr.loadSnapshot("a-b"))
+        assertNotNull(mgr.loadSnapshot("a/b"))
+        assertNull(mgr.loadSnapshot("a_b"))
+        assertNull(mgr.loadSnapshot(canonicalUuid))
+    }
 }

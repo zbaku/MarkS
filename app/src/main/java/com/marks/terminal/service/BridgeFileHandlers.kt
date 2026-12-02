@@ -16,9 +16,11 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 
 interface SafHost {
+    fun isForegroundForSaf(): Boolean
     fun launchSafOpen(multiple: Boolean, mimeTypes: Array<String>, onResult: (List<Uri>) -> Unit)
     fun launchSafTree(onResult: (List<Uri>) -> Unit)
     fun launchSafCreate(suggestedName: String, mimeType: String, onResult: (List<Uri>) -> Unit)
@@ -36,9 +38,11 @@ interface IncomingShareSink {
  * `marks-file-{pick,copy,info}`, and one-way `ACTION_SEND` clipboard capture.
  */
 object BridgeFileHandlers {
-    private val safToken = AtomicInteger(1)
+    private const val DEFAULT_SAF_PICK_TIMEOUT_MS = 30_000L
+
     @Volatile
     private var safHostRef: WeakReference<SafHost>? = null
+    private val safPickInFlight = AtomicBoolean(false)
 
     fun registerSafHost(host: SafHost?) {
         safHostRef = host?.let(::WeakReference)
@@ -131,7 +135,11 @@ object BridgeFileHandlers {
         } else {
             val file = resolvePublicFile(target)
             require(file.isFile) { "file not found or unreadable: $target" }
-            file
+            stageFileForProvider(
+                file = file,
+                allowedDirs = listOf(BridgeClipboardAndInfo.sharedDir(context), cacheSharedDir(context)),
+                stageDir = cacheSharedDir(context),
+            )
         }
 
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", resolvedFile)
@@ -190,27 +198,41 @@ object BridgeFileHandlers {
         return "notified id=$usedId"
     }
 
-    fun pickViaSaf(args: List<String>): String {
-        val host = safHostRef?.get() ?: error("MarkS UI 未在前台打开，无法弹出文件选择器")
-        val mode = when {
-            args.contains("--tree") || args.contains("--dir") -> "tree"
-            args.contains("--create") -> "create"
-            else -> "open"
+    fun pickViaSaf(args: List<String>, timeoutMs: Long = DEFAULT_SAF_PICK_TIMEOUT_MS): String {
+        val host = safHostRef?.get() ?: error("ERR_UI_UNAVAILABLE: MarkS UI 未在前台打开，无法弹出文件选择器")
+        if (!host.isForegroundForSaf()) {
+            error("ERR_UI_BACKGROUND: 应用不在前台，无法弹出文件选择器")
         }
-        val multi = args.contains("--multiple") || args.contains("-m")
-        val mimeIdx = args.indexOf("--mime")
-        val mime = if (mimeIdx >= 0 && mimeIdx + 1 < args.size) args[mimeIdx + 1] else "*/*"
-        val nameIdx = args.indexOf("--name")
-        val suggested = if (nameIdx >= 0 && nameIdx + 1 < args.size) sanitizeFilename(args[nameIdx + 1]) else "export.bin"
-        val future = CompletableFuture<List<Uri>>()
-        safToken.incrementAndGet()
-        when (mode) {
-            "tree" -> host.launchSafTree { uris -> future.complete(uris) }
-            "create" -> host.launchSafCreate(suggested, mime) { uris -> future.complete(uris) }
-            else -> host.launchSafOpen(multi, arrayOf(mime)) { uris -> future.complete(uris) }
+        if (!safPickInFlight.compareAndSet(false, true)) {
+            error("ERR_BUSY: 已有文件选择请求正在进行")
         }
-        val picked = future.get(110, TimeUnit.SECONDS)
-        return if (picked.isEmpty()) "" else picked.joinToString("\n") { it.toString() }
+        return try {
+            val mode = when {
+                args.contains("--tree") || args.contains("--dir") -> "tree"
+                args.contains("--create") -> "create"
+                else -> "open"
+            }
+            val multi = args.contains("--multiple") || args.contains("-m")
+            val mimeIdx = args.indexOf("--mime")
+            val mime = if (mimeIdx >= 0 && mimeIdx + 1 < args.size) args[mimeIdx + 1] else "*/*"
+            val nameIdx = args.indexOf("--name")
+            val suggested = if (nameIdx >= 0 && nameIdx + 1 < args.size) sanitizeFilename(args[nameIdx + 1]) else "export.bin"
+            val future = CompletableFuture<List<Uri>>()
+            when (mode) {
+                "tree" -> host.launchSafTree { uris -> future.complete(uris) }
+                "create" -> host.launchSafCreate(suggested, mime) { uris -> future.complete(uris) }
+                else -> host.launchSafOpen(multi, arrayOf(mime)) { uris -> future.complete(uris) }
+            }
+            val picked = try {
+                future.get(timeoutMs.coerceIn(1_000L, 60_000L), TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(false)
+                error("ERR_TIMEOUT: 等待文件选择超时")
+            }
+            if (picked.isEmpty()) "" else picked.joinToString("\n") { it.toString() }
+        } finally {
+            safPickInFlight.set(false)
+        }
     }
 
     fun copyFileOrUri(context: Context, args: List<String>): String {
@@ -336,6 +358,28 @@ object BridgeFileHandlers {
             if (c.moveToFirst()) c.getLong(0) else -1L
         } ?: -1L
     }.getOrElse { -1L }
+
+    internal fun stageFileForProvider(
+        file: File,
+        allowedDirs: List<File>,
+        stageDir: File,
+        maxBytes: Long = BridgeClipboardAndInfo.MAX_CLIP_CACHE_BYTES,
+        nowMs: Long = System.currentTimeMillis(),
+    ): File {
+        val canonFile = file.canonicalFile
+        val alreadyStaged = allowedDirs.any { dir ->
+            val canonDir = dir.canonicalFile
+            canonFile.path.startsWith(canonDir.path.trimEnd('/') + "/")
+        }
+        if (alreadyStaged) return canonFile
+        val len = canonFile.length()
+        require(len <= maxBytes) { "file exceeds FileProvider staging limit ($len > $maxBytes)" }
+        stageDir.mkdirs()
+        val staged = File(stageDir, "$nowMs-${sanitizeFilename(canonFile.name)}")
+        canonFile.inputStream().use { inp -> atomicCopyStreamToFile(inp, staged) }
+        BridgeClipboardAndInfo.evictSharedCacheLru(stageDir)
+        return staged
+    }
 
     private fun File.inputStreamSafeWrite(bytes: ByteArray) = atomicCopyStreamToFile(bytes.inputStream(), this)
 }

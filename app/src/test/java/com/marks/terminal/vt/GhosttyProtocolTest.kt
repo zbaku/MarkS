@@ -3,6 +3,7 @@ package com.marks.terminal.vt
 import android.view.KeyEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -136,6 +137,26 @@ class GhosttyProtocolTest {
         assertEquals(true, trunc?.historyTruncated)
 
         assertEquals(null, AttachHeader.parse("ERR attach"))
+        assertNull(AttachHeader.parse("OKAY 0 0 0"))
+        assertNull(AttachHeader.parse("OK 1 2"))
+        assertNull(AttachHeader.parse("OK -1 0 0"))
+        assertNull(AttachHeader.parse("OK 1 -2 0"))
+        assertNull(AttachHeader.parse("OK a b c"))
+        assertNull(AttachHeader.parse("OK 1 2 9"))
+        assertNull(AttachHeader.parse("OK 1 2 0 extra"))
+    }
+
+    @Test
+    fun readAttachHeaderLine_preservesReplayPayloadAndRejectsTruncatedOrUnterminatedHeaders() {
+        val valid = java.io.ByteArrayInputStream("OK 10 20 0\nPAYLOAD".toByteArray(StandardCharsets.UTF_8))
+        assertEquals("OK 10 20 0", GhosttySession.readAttachHeaderLine(valid))
+        assertEquals("PAYLOAD", valid.readBytes().toString(StandardCharsets.UTF_8))
+
+        val eofNoNewline = java.io.ByteArrayInputStream("OK 10 20 0".toByteArray(StandardCharsets.UTF_8))
+        assertNull(GhosttySession.readAttachHeaderLine(eofNoNewline))
+
+        val overLimit = java.io.ByteArrayInputStream(("OK " + "0".repeat(200) + "\nTAIL").toByteArray(StandardCharsets.UTF_8))
+        assertNull(GhosttySession.readAttachHeaderLine(overLimit))
     }
 
     @Test
@@ -219,5 +240,46 @@ class GhosttyProtocolTest {
         assertEquals(65535, GhosttySession.clampGridDim(65536, 80))
         assertEquals(65535, GhosttySession.clampGridDim(65537, 24))
         assertEquals(65535, GhosttySession.clampGridDim(Int.MAX_VALUE, 80))
+    }
+
+    @Test
+    fun validateFeedRange_acceptsValidSlicesAndRejectsOutOfBoundsOrOverflow() {
+        GhosttySession.validateFeedRange(arraySize = 10, offset = 0, len = 10)
+        GhosttySession.validateFeedRange(arraySize = 10, offset = 4, len = 6)
+        GhosttySession.validateFeedRange(arraySize = 10, offset = 10, len = 0)
+        GhosttySession.validateFeedRange(arraySize = 0, offset = 0, len = 0)
+
+        val invalidCases = listOf(
+            Triple(-1, 1, 10),
+            Triple(0, -1, 10),
+            Triple(11, 0, 10),
+            Triple(6, 5, 10),
+            Triple(Int.MAX_VALUE, 1, 10),
+            Triple(5, Int.MAX_VALUE, 10),
+        )
+        for ((off, len, size) in invalidCases) {
+            val err = runCatching { GhosttySession.validateFeedRange(size, off, len) }.exceptionOrNull()
+            assertTrue("Expected IndexOutOfBoundsException for ($off, $len, $size), got $err", err is IndexOutOfBoundsException)
+        }
+    }
+
+    @Test
+    fun parseIoStatsArray_parsesAllNineFieldsAndRejectsShortArrays() {
+        assertNull(GhosttySession.parseIoStatsArray(1, null))
+        assertNull(GhosttySession.parseIoStatsArray(1, longArrayOf(1, 2, 3)))
+        val snap = GhosttySession.parseIoStatsArray(
+            sessionId = 5,
+            arr = longArrayOf(1024L, 256L, 8L, 3L, 1L, 2L, 4L, 65_000L, 32L),
+        )!!
+        assertEquals(5, snap.sessionId)
+        assertEquals(1024L, snap.rxBytes)
+        assertEquals(256L, snap.txBytes)
+        assertEquals(8L, snap.rxChunks)
+        assertEquals(3L, snap.txChunks)
+        assertEquals(1L, snap.readErrors)
+        assertEquals(2L, snap.writeErrors)
+        assertEquals(4L, snap.slowWrites)
+        assertEquals(65_000L, snap.maxWriteUs)
+        assertEquals(32, snap.lastErrno)
     }
 }

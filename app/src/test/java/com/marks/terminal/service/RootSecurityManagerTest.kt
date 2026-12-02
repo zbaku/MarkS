@@ -58,23 +58,33 @@ class RootSecurityManagerTest {
 
         assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/ls", "-la", "/system/bin/rm")))
         assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/rm", "-f", "/sdcard/.tmp")))
+        val ownFilesDir = "/data/user/0/com.marks.terminal/files"
         assertFalse(
             RootSecurityManager.isDestructiveHostCommand(
                 listOf(
                     "/system/bin/sh",
                     "-c",
-                    "'/data/app/x/libmarks_rootd.so' --extract-tar - '/data/user/0/com.marks.terminal/files/rootfs'",
+                    "'/data/app/x/libmarks_rootd.so' --extract-tar - '$ownFilesDir/rootfs'",
+                ),
+                allowedOwnRoots = listOf(ownFilesDir),
+            ),
+        )
+        assertTrue(
+            RootSecurityManager.isDestructiveHostCommand(
+                listOf(
+                    "/system/bin/sh",
+                    "-c",
+                    "'/data/app/x/libmarks_rootd.so' --extract-tar - '$ownFilesDir/rootfs'",
                 ),
             ),
         )
 
-        val ownFilesDir = "/data/user/0/com.marks.terminal/files"
         RootSecurityManager.guardHostSuCommand(
             "rm -rf '$ownFilesDir/rootfs' && mkdir -p '$ownFilesDir/rootfs'",
             allowedOwnRoots = listOf(ownFilesDir),
         )
         RootSecurityManager.guardHostSuCommand(
-            "chmod 0644 '$ownFilesDir/backups/a.tmp'",
+            "chmod 0600 '$ownFilesDir/backups/a.tmp'",
             allowedOwnRoots = listOf(ownFilesDir),
         )
         assertTrue(
@@ -124,9 +134,22 @@ class RootSecurityManagerTest {
         assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("dd", "if=/dev/zero", "of=/data/data/com.victim/files/secret", "bs=4096", "count=1")))
         assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "P=/system/x; dd if=/dev/zero of=\$P")))
 
+        // Strict read-only allowlist blocks unlisted write verbs & TOCTOU symlink chains
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("cp", "/sdcard/x", "/data/data/com.x/files/a")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("cp", "-t", "/data/data/com.x/files", "/sdcard/x")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("install", "/sdcard/x", "/data/data/com.x/files/a")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("ln", "-s", "/data/data", "/sdcard/x")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "ln -s /data/data /sdcard/x && rm -rf /sdcard/x")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "ln -s /sdcard/sub /sdcard/x && rm -rf /sdcard/x")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("tar", "-xf", "/sdcard/x", "-C", "/data/data/com.x")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("unzip", "/sdcard/x", "-d", "/data/data/com.x")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "cd /data/data/com.x && cp /sdcard/x a")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("python3", "-c", "open('/data/data/com.x/f','w').write('x')", "/data/data/com.x")))
+
         // Benign controls: redirects to /dev/null, read-only var expansion, read from /system via cp, RootfsInstaller seeding
         assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "ls /system 2>/dev/null")))
         assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "P=/system; ls -la \"\$P\"")))
+        assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "ps -A | grep /system/bin/logcat | grep -v grep | wc -l")))
         assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "cp /system/build.prop /sdcard/out.txt")))
         assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("dd", "if=/dev/zero", "of=/sdcard/boot.img")))
         assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("dd", "if=/dev/block/boot", "of=/sdcard/boot.img")))
@@ -152,6 +175,28 @@ class RootSecurityManagerTest {
             "printf '%s\\n' '3-r6' > '$ownFilesDir/rootfs/.marks-provisioned'",
             allowedOwnRoots = listOf(ownFilesDir),
         )
+
+        val ownNativeDir = "/data/app/~~abc/com.marks.terminal-xyz/lib/arm64"
+        val bootstrapCmd = "mkdir -p '$ownFilesDir/rootfs/usr/share/terminfo' && " +
+            "cp -f '$ownFilesDir/xterm-ghostty.terminfo' '$ownFilesDir/rootfs/usr/share/terminfo/xterm-ghostty.terminfo' && " +
+            "sh '$ownFilesDir/bootstrap-marks.sh' '$ownFilesDir/rootfs' '$ownNativeDir' '$ownFilesDir/persist' && " +
+            "printf '%s\\n' '3-r6-b3' > '$ownFilesDir/rootfs/.marks-provisioned'"
+
+        val blockedWithoutNative = runCatching {
+            RootSecurityManager.guardHostSuCommand(bootstrapCmd, allowedOwnRoots = listOf(ownFilesDir))
+        }
+        assertTrue(blockedWithoutNative.exceptionOrNull() is SecurityException)
+
+        RootSecurityManager.guardHostSuCommand(
+            bootstrapCmd,
+            allowedOwnRoots = listOf(ownFilesDir, ownNativeDir),
+        )
+
+        val otherAppCmd = bootstrapCmd.replace(ownNativeDir, "/data/app/~~other/com.other-1/lib/arm64")
+        val blockedOtherApp = runCatching {
+            RootSecurityManager.guardHostSuCommand(otherAppCmd, allowedOwnRoots = listOf(ownFilesDir, ownNativeDir))
+        }
+        assertTrue(blockedOtherApp.exceptionOrNull() is SecurityException)
     }
 
     @Test
@@ -182,5 +227,120 @@ class RootSecurityManagerTest {
         assertEquals(1, lines.size)
         assertFalse(lines[0].contains("pw@host"))
         assertTrue(lines[0].contains("https://***@host:90"))
+    }
+
+    @Test
+    fun redactSensitive_coversBasicAuthHeadersEnvSuffixesJsonKeysAndSchemelessUserinfo() {
+        val raw = """
+            Authorization: Basic dXNlcjpwYXNz
+            x-api-key: sk-live-987654
+            DB_PASSWORD=myTopSecret99
+            {"access_token": "tok_secret_123", "refresh_token": "ref_456"}
+            postgres://alice:pgPass123@db.internal:5432/app
+            alice:sshPass456@bastion.internal
+            Contact alice@example.com for support on port 8080
+        """.trimIndent()
+
+        val redacted = RootSecurityManager.redactSensitive(raw)
+        assertFalse("Basic credential leaked:\n$redacted", redacted.contains("dXNlcjpwYXNz"))
+        assertFalse("x-api-key leaked:\n$redacted", redacted.contains("sk-live-987654"))
+        assertFalse("DB_PASSWORD leaked:\n$redacted", redacted.contains("myTopSecret99"))
+        assertFalse("JSON access_token leaked:\n$redacted", redacted.contains("tok_secret_123"))
+        assertFalse("JSON refresh_token leaked:\n$redacted", redacted.contains("ref_456"))
+        assertFalse("URL password leaked:\n$redacted", redacted.contains("pgPass123"))
+        assertFalse("Schemeless userinfo password leaked:\n$redacted", redacted.contains("sshPass456"))
+        assertTrue("Normal email should be preserved:\n$redacted", redacted.contains("alice@example.com"))
+    }
+
+    @Test
+    fun recordAudit_rotatesAtomicallyAndPreservesBackup() {
+        val auditDir = tempFolder.newFolder("audit_rotate")
+        val auditFile = File(auditDir, "security-audit.log")
+        val backupFile = File(auditDir, "security-audit.log.1")
+
+        RootSecurityManager.recordAudit(auditFile, "EVT1", "first-" + "a".repeat(80), maxBytes = 100L)
+        RootSecurityManager.recordAudit(auditFile, "EVT2", "second-" + "b".repeat(80), maxBytes = 100L)
+        assertTrue("First rotation must create .1 backup", backupFile.isFile)
+        val firstBackup = backupFile.readText()
+        assertTrue(firstBackup.contains("EVT1"))
+
+        RootSecurityManager.recordAudit(auditFile, "EVT3", "third-" + "c".repeat(80), maxBytes = 100L)
+        assertTrue("Second rotation must retain .1 backup atomically", backupFile.isFile)
+        assertTrue(backupFile.readText().contains("EVT2"))
+        assertTrue(auditFile.readText().contains("EVT3"))
+    }
+
+    @Test
+    fun blocksDeepNestedShellEvalDynamicCmdSubstitutionAndEscapeBins() {
+        // N1: deep sh -c nesting (> MAX_SHELL_DEPTH=4) must fail closed, not fall open as opaque token
+        val deepNested = "sh -c 'sh -c \"sh -c \\\"sh -c \\\\\\\"sh -c \\\\\\\\\\\\\\\"rm -rf /system/x\\\\\\\\\\\\\\\"\\\\\\\"\\\"\"'"
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", deepNested)))
+        assertTrue(
+            RootSecurityManager.isDestructiveHostCommand(
+                listOf(
+                    "/system/bin/sh",
+                    "-c",
+                    "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c \\\\\\\\\\\\\\\"id\\\\\\\\\\\\\\\"\\\\\\\"\\\"'\"",
+                ),
+            ),
+        )
+
+        // Double-quoted $(...) and backtick deep nesting must fail closed at depth limit
+        assertTrue(
+            RootSecurityManager.isDestructiveHostCommand(
+                listOf(
+                    "/system/bin/sh",
+                    "-c",
+                    "echo \"\$(echo \"\$(echo \"\$(echo \"\$(echo \"\$(rm -rf /system/x)\")\")\")\")\"",
+                ),
+            ),
+        )
+        assertTrue(
+            RootSecurityManager.isDestructiveHostCommand(
+                listOf(
+                    "/system/bin/sh",
+                    "-c",
+                    "echo \"`echo \\`echo \\\\\\`echo \\\\\\\\\\\\\\`echo \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\`rm -rf /system/x\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\`\\\\\\\\\\\\\\`\\\\\\`\\``\"",
+                ),
+            ),
+        )
+
+        // Multi-arg eval & dynamic command substitution at command position
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "eval \"sh\" \"-c\" \"rm -rf /system/x\"")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "eval \"echo ok\" \"; rm -rf /system/x\"")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "eval rm -rf /system/x")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "\$(echo rm) /system/x")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "\"\$(echo rm)\" /system/x")))
+        assertTrue(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "`echo rm` /system/x")))
+
+        // Unconditional blocklist for escape/privilege/kernel/power commands
+        val blocked = listOf(
+            listOf("nsenter", "-t", "1", "-m", "sh"),
+            listOf("unshare", "-m", "sh"),
+            listOf("chroot", "/"),
+            listOf("pivot_root", ".", "old"),
+            listOf("reboot"),
+            listOf("poweroff"),
+            listOf("halt"),
+            listOf("shutdown"),
+            listOf("setenforce", "0"),
+            listOf("insmod", "/tmp/a.ko"),
+            listOf("rmmod", "x"),
+            listOf("modprobe", "x"),
+            listOf("kexec", "-e"),
+            listOf("su", "-c", "ls"),
+            listOf("sudo", "ls"),
+            listOf("magisk"),
+            listOf("ksud"),
+            listOf("apd"),
+        )
+        for (cmd in blocked) {
+            assertTrue("Expected blocked: $cmd", RootSecurityManager.isDestructiveHostCommand(cmd))
+        }
+
+        // Benign controls must stay allowed
+        assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "eval \"ls\" \"/system\"")))
+        assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("/system/bin/sh", "-c", "echo \"\$(date)\"")))
+        assertFalse(RootSecurityManager.isDestructiveHostCommand(listOf("ls", "/system/bin")))
     }
 }

@@ -11,9 +11,8 @@ import org.junit.Test
 class HardwareKeyboardControllerTest {
     private data class SentKey(val action: Int, val gk: Int, val mods: Int, val cp: Int, val utf: String?)
 
-    private fun createHarness(): Pair<HardwareKeyboardController, Triple<MutableList<SentKey>, IntArray, IntArray>> {
+    private fun createHarness(): Pair<HardwareKeyboardController, Pair<MutableList<SentKey>, IntArray>> {
         val keys = mutableListOf<SentKey>()
-        val searchCalls = intArrayOf(0)
         val jumpCalls = intArrayOf(0)
         var sticky = 0
         val ctrl = HardwareKeyboardController(
@@ -22,12 +21,11 @@ class HardwareKeyboardControllerTest {
                 true
             },
             sendText = { },
-            onOpenSearch = { searchCalls[0]++ },
             onJumpToBottom = { jumpCalls[0]++ },
             getStickyMods = { sticky },
             clearStickyMods = { sticky = 0 },
         )
-        return ctrl to Triple(keys, searchCalls, jumpCalls)
+        return ctrl to (keys to jumpCalls)
     }
 
     @Test
@@ -62,7 +60,7 @@ class HardwareKeyboardControllerTest {
     @Test
     fun ctrlShortcutsAndSearchAndJumpToBottom_interceptCleanly() {
         val (ctrl, data) = createHarness()
-        val (keys, searchCalls, jumpCalls) = data
+        val (keys, jumpCalls) = data
 
         // Ctrl+C / Ctrl+D / Ctrl+Z
         assertTrue(ctrl.onKeyDown(KeyEvent.KEYCODE_C, KeyEvent.META_CTRL_ON, 'c'.code, eventTime = 20))
@@ -71,15 +69,16 @@ class HardwareKeyboardControllerTest {
         assertEquals(3, keys.size)
         assertTrue(keys.all { (it.mods and GhosttyNative.MOD_CTRL) != 0 && it.utf == null })
 
-        // Ctrl+Shift+F -> search callback without sending key to PTY
+        // Ctrl+Shift+F should pass through to PTY instead of being swallowed by a removed search UI
         assertTrue(ctrl.onKeyDown(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON, 'F'.code, eventTime = 23))
-        assertEquals(1, searchCalls[0])
-        assertEquals(3, keys.size)
+        assertEquals(4, keys.size)
+        assertEquals(GhosttyNative.KEY_A + ('f' - 'a'), keys[3].gk)
+        assertEquals(GhosttyNative.MOD_CTRL or GhosttyNative.MOD_SHIFT, keys[3].mods and (GhosttyNative.MOD_CTRL or GhosttyNative.MOD_SHIFT))
 
         // Shift+End -> jump to bottom without sending key to PTY
         assertTrue(ctrl.onKeyDown(KeyEvent.KEYCODE_MOVE_END, KeyEvent.META_SHIFT_ON, 0, eventTime = 24))
         assertEquals(1, jumpCalls[0])
-        assertEquals(3, keys.size)
+        assertEquals(4, keys.size)
     }
 
     @Test

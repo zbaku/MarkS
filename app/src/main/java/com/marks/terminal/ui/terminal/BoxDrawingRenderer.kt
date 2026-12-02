@@ -129,6 +129,7 @@ object BoxDrawingRenderer {
         val prevStyle = paint.style
         val prevStroke = paint.strokeWidth
         val prevCap = paint.strokeCap
+        val prevJoin = paint.strokeJoin
         val prevAlpha = paint.alpha
         paint.color = color
 
@@ -142,6 +143,7 @@ object BoxDrawingRenderer {
         paint.style = prevStyle
         paint.strokeWidth = prevStroke
         paint.strokeCap = prevCap
+        paint.strokeJoin = prevJoin
         paint.alpha = prevAlpha
     }
 

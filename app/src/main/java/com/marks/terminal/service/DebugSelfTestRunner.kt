@@ -3,11 +3,11 @@ package com.marks.terminal.service
 import android.content.Context
 import android.os.Environment
 import com.marks.terminal.BuildConfig
-import com.marks.terminal.state.GhosttySearchBackend
 import com.marks.terminal.state.GhosttyVtRecoverySession
 import com.marks.terminal.state.SessionLifecycleEvent
 import com.marks.terminal.state.TerminalAppState
 import com.marks.terminal.vt.GhosttySession
+import com.marks.terminal.vt.TerminalSnapshot
 import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -44,8 +44,9 @@ object DebugSelfTestRunner {
             "stage3_reset_daemon" -> {
                 RootDaemonManager.execCommand(appState.socketPathValue(), "pkill -9 -f 'sleep 30[01]' || true")
                 RootfsInstaller.gracefulStopDaemon(context, killSessions = true)
-                appState.startOrReconnect(null)
+                appState.startOrReconnect(resetContainer = false)
             }
+            "logs_drill" -> runLogsDrill(context, appState)
         }
     }
 
@@ -61,23 +62,12 @@ object DebugSelfTestRunner {
         // 1. Feed 12,000 CJK + mixed-case lines without marker collision.
         val cmd = "seq 1 12000 | awk '{printf \"ROW_%05d_中文匹配_%s\\n\", \$1, (\$1%2==0?\"Alpha\":\"alpha\")}' && printf '__MARKS_%s__\\n' 'GEN_DONE'\n"
         gs1.writeBytes(cmd.toByteArray())
-        val foundGen = waitForSearchMarker(gs1, "__MARKS_GEN_DONE__", timeoutMs = 12_000L)
+        val foundGen = waitForTerminalText(gs1, "__MARKS_GEN_DONE__", timeoutMs = 12_000L)
         val memBefore = gs1.getMemoryUsage()
         val compressOutcome = appState.scrollbackManager.maybeCompressIncremental(GhosttyVtRecoverySession(gs1))
         val memAfter = gs1.getMemoryUsage()
 
-        // 2. CJK + case-sensitive search test.
-        val searchBackend = GhosttySearchBackend(gs1)
-        appState.searchController.open(searchBackend)
-        appState.searchController.updateQuery("中文匹配", searchBackend)?.join()
-        val cjkTotal = appState.searchController.snapshot.total
-        appState.searchController.updateQuery("Alpha", searchBackend)?.join()
-        val ciTotal = appState.searchController.snapshot.total
-        appState.searchController.toggleCaseSensitive(searchBackend)?.join()
-        val csTotal = appState.searchController.snapshot.total
-        appState.searchController.close(searchBackend)
-
-        // 3. VT Snapshot encode -> save -> load -> restore roundtrip.
+        // 2. VT Snapshot encode -> save -> load -> restore roundtrip.
         val byteSeq1 = RootDaemonManager.listSessions(sockPath).firstOrNull { it.id == primaryId }?.byteSeq ?: 0L
         val encoded = gs1.encodeSnapshot()
         val primaryUuid = appState.sessionItems.firstOrNull { it.id == primaryId }?.uuid ?: "primary"
@@ -89,11 +79,10 @@ object DebugSelfTestRunner {
         if (loaded != null) {
             val probe = GhosttySession(9001, loaded.cols, loaded.rows)
             try {
-                if (probe.restoreSnapshot(loaded.payload) && probe.searchStart("ROW_12000", true)) {
-                    repeat(20) {
-                        val step = probe.searchStep() ?: return@repeat
-                        snapRestoredMatch = step[1]
-                        if (step[0] == 2) return@repeat
+                if (probe.restoreSnapshot(loaded.payload)) {
+                    val snap = probe.updateSnapshot(forceFull = true)
+                    if (snap != null && snapshotContainsText(snap, "ROW_12000")) {
+                        snapRestoredMatch = 1
                     }
                 }
             } finally {
@@ -125,14 +114,13 @@ object DebugSelfTestRunner {
         )
         stateFile(context).writeText(json.encodeToString(state))
 
-        val ok = foundGen && cjkTotal >= 1000 && ciTotal > csTotal && csTotal > 0 &&
+        val ok = foundGen &&
             snapSaved && snapRestoredMatch >= 1 && sessions.size >= 3 &&
             psOut.contains("sleep 300") && psOut.contains("sleep 301")
         log.appendText(
             buildString {
                 append("DRILL_FOUND_GEN=$foundGen\n")
                 append("MEM_BEFORE=${memBefore?.totalResidentBytes ?: -1} MEM_AFTER=${memAfter?.totalResidentBytes ?: -1} COMPRESS=$compressOutcome\n")
-                append("SEARCH_CJK_TOTAL=$cjkTotal SEARCH_CI=$ciTotal SEARCH_CS=$csTotal\n")
                 append("SNAP_BYTES=${encoded?.size ?: -1} SNAP_SAVED=$snapSaved SNAP_RESTORE_MATCH=$snapRestoredMatch\n")
                 append("ROOTD_PID=${health?.pid ?: -1} ALIVE_SESSIONS=${sessions.size} SAVED_SNAPS=$savedSnaps\n")
                 append("PS_BEFORE:\n$psOut\n")
@@ -191,22 +179,146 @@ object DebugSelfTestRunner {
         logFile().appendText("=== STAGE3_CLEANUP=DONE ===\n")
     }
 
-    private suspend fun waitForSearchMarker(gs: GhosttySession, marker: String, timeoutMs: Long): Boolean {
+    private suspend fun waitForTerminalText(gs: GhosttySession, marker: String, timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            if (gs.searchStart(marker, true)) {
-                repeat(40) {
-                    val res = gs.searchStep() ?: return@repeat
-                    if (res[1] >= 1) { gs.searchClear(); return true }
-                    if (res[0] == 2) return@repeat
-                }
-                gs.searchClear()
+            val snap = gs.updateSnapshot(forceFull = true)
+            if (snap != null && snapshotContainsText(snap, marker)) {
+                return true
             }
             delay(150L)
         }
         return false
     }
 
+    private fun snapshotContainsText(snap: TerminalSnapshot, needle: String): Boolean {
+        if (needle.isEmpty()) return true
+        val sb = StringBuilder(snap.cols)
+        for (r in 0 until snap.rows) {
+            sb.setLength(0)
+            for (c in 0 until snap.cols) {
+                val cpOrPool = snap.cellCodepointOrPool(r, c)
+                if (cpOrPool < 0) {
+                    sb.append(snap.readGraphemeFromPool(cpOrPool))
+                } else if (cpOrPool > 0 && Character.isValidCodePoint(cpOrPool)) {
+                    sb.appendCodePoint(cpOrPool)
+                }
+            }
+            if (sb.indexOf(needle) >= 0) return true
+        }
+        return false
+    }
+
+    private suspend fun runLogsDrill(context: Context, appState: TerminalAppState) {
+        val log = logsDrillLogFile()
+        log.parentFile?.mkdirs()
+        log.writeText("=== LOGS_DRILL_START ===\n")
+        val details = StringBuilder()
+        var ok = false
+        try {
+            var ready = false
+            repeat(100) {
+                val sid = appState.activeSessionId
+                if (TerminalForegroundService.isBridgeListening &&
+                    sid != null &&
+                    appState.ghosttySession(sid) != null
+                ) {
+                    ready = true
+                    return@repeat
+                }
+                delay(100L)
+            }
+            val sockPath = appState.socketPathValue()
+            val primaryId = appState.activeSessionId ?: error("no active session (ready=$ready)")
+            val gs = appState.ghosttySession(primaryId) ?: error("no attached GhosttySession for s$primaryId")
+
+            val drillToken = "drill_tok_abc123"
+            val drillProxyPass = "drillPass99"
+            MarksLog.i("LogsDrill", "hello Bearer $drillToken")
+            MarksDiagnostics.recordIoEvent("DRILL", "http://u:$drillProxyPass@127.0.0.1:8080")
+            MarksDiagnostics.flushSync(2_000L)
+
+            val logsDir = MarksDiagnostics.logsDir() ?: File(context.filesDir, "logs")
+            val appLogText = File(logsDir, "app.log").takeIf { it.isFile }?.readText().orEmpty()
+            val ioLogText = File(logsDir, "io.log").takeIf { it.isFile }?.readText().orEmpty()
+            val appHasDrill = appLogText.contains("[LogsDrill] hello")
+            val ioHasDrill = ioLogText.contains("[DRILL]")
+            val redactedSecrets = !appLogText.contains(drillToken) &&
+                !ioLogText.contains(drillProxyPass) &&
+                appLogText.contains("[REDACTED]") &&
+                ioLogText.contains("***@")
+
+            val ioOnOut = RootDaemonManager.execCommand(sockPath, "marks-logs io on").trim()
+            delay(150L)
+            val ptyMarker = "LOGS_DRILL_PTY_OK_${System.currentTimeMillis()}"
+            gs.writeBytes("printf '%s\\n' '$ptyMarker'\n".toByteArray())
+
+            val ptyFile = MarksDiagnostics.ptyIoLogFile(primaryId)
+            var ptyText = ""
+            repeat(40) {
+                ptyText = ptyFile?.takeIf { it.isFile }?.readText().orEmpty()
+                if (ptyText.contains("TX ") && ptyText.contains("RX ") && ptyText.contains(ptyMarker)) {
+                    return@repeat
+                }
+                delay(100L)
+            }
+            val ptyCaptured = ptyText.contains("TX ") && ptyText.contains("RX ") && ptyText.contains(ptyMarker)
+            val ptySizeBeforeClear = ptyFile?.length() ?: -1L
+
+            val statusOut = RootDaemonManager.execCommand(sockPath, "marks-logs status").trim()
+            val tailAppOut = RootDaemonManager.execCommand(sockPath, "marks-logs tail app -n 20").trim()
+            val tailIoOut = RootDaemonManager.execCommand(sockPath, "marks-logs tail io -n 20").trim()
+            val doctorOut = RootDaemonManager.execCommand(sockPath, "marks-doctor").trim()
+
+            val ioOffOut = RootDaemonManager.execCommand(sockPath, "marks-logs io off").trim()
+            val clearPtyOut = RootDaemonManager.execCommand(sockPath, "marks-logs clear pty").trim()
+            val finalStatusOut = RootDaemonManager.execCommand(sockPath, "marks-logs status").trim()
+            MarksDiagnostics.flushSync(2_000L)
+
+            val ptyFilesAfterClear = logsDir.listFiles()?.count { it.name.startsWith("pty-io-") } ?: -1
+            val crashCount = logsDir.listFiles()?.count { it.name.startsWith("crash-") } ?: -1
+            val stallCount = logsDir.listFiles()?.count { it.name.startsWith("stall-") } ?: -1
+
+            val statusOk = statusOut.contains("raw_pty_recording=on") && statusOut.contains("pty_session s$primaryId")
+            val tailOk = tailAppOut.contains("[LogsDrill]") &&
+                !tailAppOut.contains(drillToken) &&
+                tailIoOut.contains("[DRILL]") &&
+                !tailIoOut.contains(drillProxyPass)
+            val doctorOk = doctorOut.contains("logs=")
+            val offOk = ioOffOut.contains("pty_raw_io=off") &&
+                clearPtyOut.startsWith("cleared pty files=") &&
+                finalStatusOut.contains("raw_pty_recording=off") &&
+                ptyFilesAfterClear == 0
+
+            ok = ready && appHasDrill && ioHasDrill && redactedSecrets &&
+                ioOnOut.contains("pty_raw_io=on") && ptyCaptured &&
+                statusOk && tailOk && doctorOk && offOk &&
+                crashCount == 0 && stallCount == 0
+
+            details.append("BRIDGE_READY=$ready PRIMARY_ID=$primaryId\n")
+            details.append("APP_HAS_DRILL=$appHasDrill IO_HAS_DRILL=$ioHasDrill REDACTED_SECRETS=$redactedSecrets\n")
+            details.append("IO_ON=$ioOnOut PTY_CAPTURED=$ptyCaptured PTY_SIZE=$ptySizeBeforeClear\n")
+            details.append("STATUS_OK=$statusOk TAIL_OK=$tailOk DOCTOR_OK=$doctorOk OFF_OK=$offOk\n")
+            details.append("PTY_AFTER_CLEAR=$ptyFilesAfterClear CRASH_COUNT=$crashCount STALL_COUNT=$stallCount\n")
+            details.append("--- STATUS ---\n$statusOut\n")
+            details.append("--- DOCTOR_LOGS ---\n${doctorOut.lines().filter { it.trimStart().startsWith("logs=") }.joinToString("\n")}\n")
+        } catch (t: Throwable) {
+            details.append("ERROR=${t.javaClass.simpleName}: ${t.message}\n")
+        } finally {
+            runCatching {
+                MarksDiagnostics.setRawPtyRecordingEnabled(context, false)
+                RootDaemonManager.execCommand(
+                    appState.socketPathValue(),
+                    "marks-logs io off >/dev/null 2>&1; marks-logs clear pty >/dev/null 2>&1 || true",
+                )
+                MarksDiagnostics.flushSync(1_000L)
+            }
+            details.append("LOGS_DRILL=${if (ok) "PASS" else "FAIL"}\n")
+            log.appendText(details.toString())
+        }
+    }
+
     private fun stateFile(context: Context): File = File(context.filesDir, "stage3_drill_state.json")
     private fun logFile(): File = File(Environment.getExternalStorageDirectory(), "Claude/03-代码项目/MarkS/.tmp_stage3_drill.log")
+    private fun logsDrillLogFile(): File = File(Environment.getExternalStorageDirectory(), "Claude/03-代码项目/MarkS/.tmp_logs_drill.log")
 }

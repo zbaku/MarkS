@@ -27,10 +27,13 @@ if [ -n "$PERSIST_DIR" ] && [ -d "$PERSIST_DIR/usr_local" ]; then
     rm -f "$PERSIST_DIR/usr_local/bin/edit"
 fi
 
-# 1. Timezone, hostname, hosts, dynamic DNS symlink
-printf 'Asia/Taipei\n' > "$R/etc/timezone"
-if [ -f "$R/usr/share/zoneinfo/Asia/Taipei" ]; then
-    ln -sf /usr/share/zoneinfo/Asia/Taipei "$R/etc/localtime"
+# 1. Timezone (sync from Android host when valid; never hardcode Asia/Taipei), hostname, hosts, dynamic DNS symlink
+HOST_TZ="${4:-}"
+if [ -n "$HOST_TZ" ] && [ -f "$R/usr/share/zoneinfo/$HOST_TZ" ]; then
+    printf '%s\n' "$HOST_TZ" > "$R/etc/timezone"
+    ln -sf "/usr/share/zoneinfo/$HOST_TZ" "$R/etc/localtime"
+elif [ -f "$R/etc/timezone" ] && [ "$(cat "$R/etc/timezone" 2>/dev/null)" = "Asia/Taipei" ]; then
+    rm -f "$R/etc/timezone" "$R/etc/localtime"
 fi
 
 printf 'ubuntu\n' > "$R/etc/hostname"
@@ -74,6 +77,8 @@ cat > "$R/etc/gitconfig" <<'EOF'
 [core]
 	fileMode = false
 	symlinks = false
+[color]
+	ui = auto
 EOF
 
 cat > "$R/etc/tmux.conf" <<'EOF'
@@ -96,11 +101,6 @@ export LC_ALL=C.UTF-8
 export TERM="${TERM:-xterm-256color}"
 export COLORTERM=truecolor
 export COLORFGBG="${COLORFGBG:-15;0}"
-if [ -f /usr/share/zoneinfo/Asia/Taipei ]; then
-    export TZ=Asia/Taipei
-else
-    export TZ=CST-8
-fi
 export TMPDIR=/tmp
 export XDG_RUNTIME_DIR=/run/user/0
 export TMUX_TMPDIR=/run/tmux
@@ -128,10 +128,11 @@ if [ -f "$R/etc/bash.bashrc" ] && ! grep -q "marks-compat.sh" "$R/etc/bash.bashr
     printf '\n[ -f /etc/profile.d/marks-compat.sh ] && . /etc/profile.d/marks-compat.sh\n' >> "$R/etc/bash.bashrc"
 fi
 
-# Strip stock Ubuntu OSC 0 title-setting PS1 so dynamic drawer titles reflect real foreground state
+# Enable color prompt for *-256color terminals and strip OSC 0 title-setting PS1
 for rcfile in "$R/root/.bashrc" "$PERSIST_DIR/root/.bashrc"; do
     if [ -n "$rcfile" ] && [ -f "$rcfile" ]; then
         sed -i -E 's/(\\\[)?(\\e|\\033)\]0;[^"]*(\\a|\\007)(\\\])?//g' "$rcfile" 2>/dev/null || true
+        sed -i -E 's/^([[:space:]]*)xterm-color\)/\1xterm-color|*-256color)/g' "$rcfile" 2>/dev/null || true
     fi
 done
 
@@ -210,14 +211,14 @@ done
 exec /bin/bash -l
 EOF
 
-    rm -f "$BIN_DIR/xdg-open" "$BIN_DIR/marks-clip"
+    rm -f "$BIN_DIR/xdg-open" "$BIN_DIR/marks-clip" "$BIN_DIR/marks-backup"
     for alias in \
         marks-clip pbcopy pbpaste xclip xsel wl-copy wl-paste termux-clipboard-get termux-clipboard-set \
         marks-open xdg-open open sensible-browser termux-open-url \
         marks-share termux-share marks-media-scan termux-media-scan \
         marks-notify notify-send termux-notification \
         marks-file-pick marks-file-copy marks-file-info \
-        marks-device-info marks-net-diag marks-vibrate marks-proxy marks-backup marks-doctor; do
+        marks-device-info marks-net-diag marks-vibrate marks-proxy marks-doctor marks-logs; do
         ln -sf marks-bridge "$BIN_DIR/$alias"
     done
 

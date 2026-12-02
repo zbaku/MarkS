@@ -250,6 +250,11 @@ static int spawn_shell(pty_worker_t *w) {
         rootd_apply_android_groups();
         rootd_set_clean_env();
         if (w->uuid[0]) setenv("MARKS_SESSION_UUID", w->uuid, 1);
+        if (w->id > 0) {
+            char sid_buf[24];
+            snprintf(sid_buf, sizeof(sid_buf), "%d", w->id);
+            setenv("MARKS_SESSION_ID", sid_buf, 1);
+        }
         if (chdir("/root") < 0) (void)chdir("/");
         if (access("/bin/bash", X_OK) == 0) execl("/bin/bash", "bash", "-l", (char *)NULL);
         execl("/bin/sh", "sh", "-l", (char *)NULL);
@@ -320,6 +325,7 @@ static bool handle_ctrl_conn(pty_worker_t *w, int cfd) {
         }
         if (w->client_fd >= 0) { close(w->client_fd); w->client_fd = -1; }
 
+        rootd_set_socket_timeouts(app_fd, 0, 0);
         int buf_sz = 512 * 1024;
         setsockopt(app_fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
         setsockopt(app_fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
@@ -352,9 +358,9 @@ static bool handle_ctrl_conn(pty_worker_t *w, int cfd) {
         return false;
     }
     if (strcmp(line, "KILL") == 0) {
-        if (w->shell_pid > 1) {
-            rootd_kill_session_tree(w->shell_pid, w->uuid);
-            reap_shell_bounded(w);
+        if (w->shell_pid > 1 || w->uuid[0]) {
+            rootd_kill_session_tree(w->alive ? w->shell_pid : -1, w->uuid);
+            if (w->alive) reap_shell_bounded(w);
         }
         marks_write_all(cfd, "OK\n", 3);
         close(cfd);
@@ -426,7 +432,10 @@ void rootd_pty_worker_main(int id, const char *uuid, uint16_t cols, uint16_t row
 
         if (pfds[0].revents & POLLIN) {
             int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
-            if (cfd >= 0 && handle_ctrl_conn(&w, cfd)) break;
+            if (cfd >= 0) {
+                rootd_set_socket_timeouts(cfd, 2000, 2000);
+                if (handle_ctrl_conn(&w, cfd)) break;
+            }
         }
         if (w.pty_master >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
             uint8_t buf[16384];
@@ -458,9 +467,9 @@ void rootd_pty_worker_main(int id, const char *uuid, uint16_t cols, uint16_t row
         }
     }
 
-    if (w.shell_pid > 1) {
-        rootd_kill_session_tree(w.shell_pid, w.uuid);
-        reap_shell_bounded(&w);
+    if (w.shell_pid > 1 || w.uuid[0]) {
+        rootd_kill_session_tree(w.alive ? w.shell_pid : -1, w.uuid);
+        if (w.alive) reap_shell_bounded(&w);
     }
     if (w.pty_master >= 0) close(w.pty_master);
     if (w.client_fd >= 0) close(w.client_fd);

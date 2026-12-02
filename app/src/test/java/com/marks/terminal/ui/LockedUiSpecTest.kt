@@ -15,11 +15,19 @@ class LockedUiSpecTest {
     }
 
     @Test
-    fun settingsHome_hasStrictlyThreeItems() {
+    fun settingsScreen_hasUnifiedSectionsQuickToolbarAndIconSet() {
         assertEquals(
-            listOf("终端字号", "切换系统键盘", "重置 Ubuntu 容器"),
-            SettingsSpec.homeItemTitles,
+            listOf("终端显示", "输入与交互", "容器与诊断"),
+            SettingsSpec.sectionTitles,
         )
+        assertEquals(
+            listOf("切换系统键盘", "设置"),
+            SettingsSpec.quickToolbarLabels,
+        )
+        assertEquals("0 B", SettingsSpec.formatBytesCompact(0L))
+        assertEquals("1.8 KB", SettingsSpec.formatBytesCompact(1843L))
+        assertEquals("142.0 MB", SettingsSpec.formatBytesCompact(148_897_792L))
+        assertTrue(MarksIconKind.entries.size >= 27)
     }
 
     @Test

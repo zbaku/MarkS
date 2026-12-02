@@ -151,4 +151,53 @@ class TerminalSelectionControllerTest {
         // Scrolled off bottom allows full viewport rows
         assertEquals(29, TerminalSelectionController.maxSelectableRow(makeSnap(20, 30, 0, false, true, setOf(0)), 30))
     }
+
+    @Test
+    fun endDrag_emitsSelReleaseOnlyWhenNativeGestureFallbackWasUsed() {
+        class FakeOps(
+            var wordResult: Boolean,
+            var handleMoveResult: Int,
+        ) : com.marks.terminal.ui.terminal.SelectionSessionOps {
+            val gestureEvents = mutableListOf<Int>()
+            override fun selectWordAt(col: Int, row: Int): Boolean = wordResult
+            override fun moveSelectionHandle(moveStart: Boolean, col: Int, row: Int): Int = handleMoveResult
+            override fun selectionGesture(
+                eventType: Int,
+                col: Int,
+                row: Int,
+                xPx: Float,
+                yPx: Float,
+                screenH: Int,
+            ): Boolean {
+                gestureEvents.add(eventType)
+                return true
+            }
+        }
+
+        // Case 1: selectWordAt + moveSelectionHandle succeeded -> no SEL_DRAG, so endDrag must NOT send SEL_RELEASE
+        val ctrl1 = TerminalSelectionController {}
+        val ops1 = FakeOps(wordResult = true, handleMoveResult = 2)
+        assertTrue(ctrl1.startLongPressOps(ops1, 2, 1, 20f, 20f, 400))
+        ctrl1.beginHandleDrag(SelectionHandleHit.END)
+        ctrl1.updateDragOps(ops1, 5, 1, 50f, 20f, 400)
+        ctrl1.endDragOps(ops1, 5, 1, 50f, 20f, 400)
+        assertTrue("Handle move should not emit SEL_RELEASE: ${ops1.gestureEvents}", ops1.gestureEvents.isEmpty())
+
+        // Case 2: moveSelectionHandle fell back to SEL_DRAG -> endDrag must emit SEL_RELEASE once
+        val ctrl2 = TerminalSelectionController {}
+        val ops2 = FakeOps(wordResult = true, handleMoveResult = 0)
+        assertTrue(ctrl2.startLongPressOps(ops2, 2, 1, 20f, 20f, 400))
+        ctrl2.beginHandleDrag(SelectionHandleHit.END)
+        ctrl2.updateDragOps(ops2, 6, 1, 60f, 20f, 400)
+        ctrl2.endDragOps(ops2, 6, 1, 60f, 20f, 400)
+        ctrl2.endDragOps(ops2, 6, 1, 60f, 20f, 400)
+        assertEquals(listOf(GhosttyNative.SEL_DRAG, GhosttyNative.SEL_RELEASE), ops2.gestureEvents)
+
+        // Case 3: startLongPress fell back to SEL_PRESS -> endDrag must emit SEL_RELEASE
+        val ctrl3 = TerminalSelectionController {}
+        val ops3 = FakeOps(wordResult = false, handleMoveResult = 2)
+        assertTrue(ctrl3.startLongPressOps(ops3, 2, 1, 20f, 20f, 400))
+        ctrl3.endDragOps(ops3, 2, 1, 20f, 20f, 400)
+        assertEquals(listOf(GhosttyNative.SEL_PRESS, GhosttyNative.SEL_RELEASE), ops3.gestureEvents)
+    }
 }

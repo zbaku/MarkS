@@ -139,6 +139,13 @@ internal class DirectionalImeSelection {
         val e = max(anchor, focus).coerceIn(0, textLen)
         return if (e > s) s to e else null
     }
+
+    fun clampedDirectionalRange(textLen: Int): Pair<Int, Int>? {
+        if (!isActive || textLen <= 0) return null
+        val a = anchor.coerceIn(0, textLen)
+        val f = focus.coerceIn(0, textLen)
+        return if (a != f) a to f else null
+    }
 }
 
 internal fun stepSelectionFocusByKeyCode(text: String, focus: Int, keyCode: Int): Int? {
@@ -224,6 +231,14 @@ class TerminalImeBridge(
     private val onRefreshFrame: () -> Unit = {},
     private val onWriteFailed: (String) -> Unit = {},
     private val runAsyncWrite: ((() -> Unit) -> Unit) = { task -> defaultWriteExecutor.execute(task) },
+    private val clockMs: () -> Long = { SystemClock.uptimeMillis() },
+    private val sendKeyToSession: (GhosttySession, Int, Int, Int, Int, String?) -> Boolean =
+        { s, act, key, mods, cp, txt -> s.sendKey(act, key, mods, cp, txt) },
+    private val pasteTextToSession: (GhosttySession, String, Boolean) -> Boolean =
+        { s, txt, isClip -> s.pasteText(txt, isClip) },
+    private val writeBytesToSession: (GhosttySession, ByteArray) -> Boolean =
+        { s, bytes -> s.writeBytes(bytes) },
+    private val scrollSessionToBottom: (GhosttySession) -> Unit = { s -> s.scrollToBottom() },
 ) {
     var composingText: String = ""
         private set
@@ -232,6 +247,10 @@ class TerminalImeBridge(
     private var lastInputCommitAtMs = 0L
     private var lastSyncedCursor = -1
     private var lastSyncedTextLen = -1
+    private var lastFinishCommittedText: String? = null
+    private var lastFinishCommittedAtMs = 0L
+    private var lastFinishCommittedInBatch = false
+    private var batchEditDepth = 0
 
     private fun dispatchOrdered(forceAsync: Boolean, action: () -> Unit) {
         if (forceAsync || pendingAsyncWrites.get() > 0) {
@@ -255,46 +274,53 @@ class TerminalImeBridge(
 
     val translator = ImeInputTranslator(
         sendBackspace = { mods ->
-            dispatchOrdered(forceAsync = false) {
-                getSession()?.sendKey(GhosttyNative.KEY_ACTION_PRESS, GhosttyNative.KEY_BACKSPACE, mods)
+            val target = getSession()
+            if (target != null) {
+                dispatchOrdered(forceAsync = false) {
+                    sendKeyToSession(target, GhosttyNative.KEY_ACTION_PRESS, GhosttyNative.KEY_BACKSPACE, mods, 0, null)
+                }
             }
         },
         sendKeyCodePoint = { cp, mods, txt ->
-            val lower = Character.toLowerCase(cp)
-            val gk = if (lower in 'a'.code..'z'.code) GhosttyNative.KEY_A + (lower - 'a'.code)
-            else GhosttyNative.KEY_UNIDENTIFIED
-            dispatchOrdered(forceAsync = false) {
-                getSession()?.sendKey(GhosttyNative.KEY_ACTION_PRESS, gk, mods, lower, txt)
+            val target = getSession()
+            if (target != null) {
+                val lower = Character.toLowerCase(cp)
+                val gk = if (lower in 'a'.code..'z'.code) GhosttyNative.KEY_A + (lower - 'a'.code)
+                else GhosttyNative.KEY_UNIDENTIFIED
+                dispatchOrdered(forceAsync = false) {
+                    sendKeyToSession(target, GhosttyNative.KEY_ACTION_PRESS, gk, mods, lower, txt)
+                }
             }
         },
         commitPlainText = { txt ->
-            val s = getSession() ?: return@ImeInputTranslator
+            val target = getSession() ?: return@ImeInputTranslator
             val bytes = txt.toByteArray(Charsets.UTF_8)
             val isLarge = bytes.size > LARGE_COMMIT_ASYNC_THRESHOLD_BYTES
             dispatchOrdered(forceAsync = isLarge) {
                 val ok = if (isLarge) {
-                    writeBytesChunkedWithRetry(bytes) { chunk -> s.writeBytes(chunk) }
+                    writeBytesChunkedWithRetry(bytes) { chunk -> writeBytesToSession(target, chunk) }
                 } else {
                     val isSingleLine = txt.indexOf('\n') < 0 && txt.indexOf('\r') < 0
                     if (isSingleLine) {
-                        s.sendKey(GhosttyNative.KEY_ACTION_PRESS, GhosttyNative.KEY_UNIDENTIFIED, 0, 0, txt) ||
-                            s.writeBytes(bytes)
+                        sendKeyToSession(target, GhosttyNative.KEY_ACTION_PRESS, GhosttyNative.KEY_UNIDENTIFIED, 0, 0, txt) ||
+                            writeBytesToSession(target, bytes)
                     } else {
-                        s.pasteText(txt, isClipboard = false) || s.writeBytes(bytes)
+                        pasteTextToSession(target, txt, false) || writeBytesToSession(target, bytes)
                     }
                 }
                 if (ok) {
-                    s.scrollToBottom()
+                    scrollSessionToBottom(target)
                 } else {
                     onWriteFailed("文本发送未完成：终端写入超时或连接已断开")
                 }
             }
         },
         sendEnter = { mods ->
-            dispatchOrdered(forceAsync = false) {
-                getSession()?.let { s ->
-                    s.sendKey(GhosttyNative.KEY_ACTION_PRESS, GhosttyNative.KEY_ENTER, mods)
-                    s.scrollToBottom()
+            val target = getSession()
+            if (target != null) {
+                dispatchOrdered(forceAsync = false) {
+                    sendKeyToSession(target, GhosttyNative.KEY_ACTION_PRESS, GhosttyNative.KEY_ENTER, mods, 0, null)
+                    scrollSessionToBottom(target)
                 }
             }
         },
@@ -303,6 +329,9 @@ class TerminalImeBridge(
     }
 
     fun createInputConnection(outAttrs: EditorInfo): InputConnection {
+        lastFinishCommittedText = null
+        lastFinishCommittedInBatch = false
+        batchEditDepth = 0
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_ACTION_NONE or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
@@ -314,10 +343,10 @@ class TerminalImeBridge(
         } else {
             line?.cursorOffset ?: 0
         }
-        val activeSel = if (line != null) imeSelection.orderedRange(line.text.length) else null
-        if (activeSel != null) {
-            outAttrs.initialSelStart = imeSelection.anchor
-            outAttrs.initialSelEnd = imeSelection.focus
+        val dirSel = line?.let { imeSelection.clampedDirectionalRange(it.text.length) }
+        if (dirSel != null) {
+            outAttrs.initialSelStart = dirSel.first
+            outAttrs.initialSelEnd = dirSel.second
         } else {
             outAttrs.initialSelStart = cur
             outAttrs.initialSelEnd = cur
@@ -451,11 +480,7 @@ class TerminalImeBridge(
             val snap = getSnapshot()
             val line = TerminalPromptInputEditor.extract(snap)
             val ed = resolveEditableSelection(snap, getSelectionAnchor())
-            val dirSel = if (line != null && imeSelection.orderedRange(line.text.length) != null) {
-                imeSelection.anchor to imeSelection.focus
-            } else {
-                null
-            }
+            val dirSel = line?.let { imeSelection.clampedDirectionalRange(it.text.length) }
             val selStart = dirSel?.first ?: ed?.second ?: line?.cursorOffset ?: 0
             val selEnd = dirSel?.second ?: ed?.third ?: line?.cursorOffset ?: 0
             return ExtractedText().apply {
@@ -545,15 +570,43 @@ class TerminalImeBridge(
             }
         }
 
+        override fun beginBatchEdit(): Boolean {
+            batchEditDepth++
+            super.beginBatchEdit()
+            return true
+        }
+
+        override fun endBatchEdit(): Boolean {
+            if (batchEditDepth > 0) batchEditDepth--
+            if (batchEditDepth == 0) {
+                lastFinishCommittedInBatch = false
+            }
+            super.endBatchEdit()
+            return true
+        }
+
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-            composingText = text?.toString() ?: ""
+            val str = text?.toString() ?: ""
+            if (str.isNotEmpty()) {
+                lastFinishCommittedText = null
+                lastFinishCommittedInBatch = false
+            }
+            composingText = str
             onInvalidate()
             return true
         }
 
         override fun finishComposingText(): Boolean {
-            if (composingText.isNotEmpty()) {
+            val pending = composingText
+            if (pending.isNotEmpty()) {
                 composingText = ""
+                val now = clockMs()
+                lastFinishCommittedText = pending
+                lastFinishCommittedAtMs = now
+                lastFinishCommittedInBatch = batchEditDepth > 0
+                lastInputCommitAtMs = now
+                deleteActiveSelection(copyToClipboard = false)
+                translator.handleCommitText(pending)
                 onInvalidate()
             }
             return true
@@ -563,6 +616,20 @@ class TerminalImeBridge(
             val wasComposing = composingText.isNotEmpty()
             composingText = ""
             val str = text?.toString() ?: ""
+            val now = clockMs()
+            val inSameBatchDedup = lastFinishCommittedInBatch && batchEditDepth > 0
+            val inTimeWindowDedup = now - lastFinishCommittedAtMs <= FINISH_COMMIT_DEDUP_WINDOW_MS
+            if (!wasComposing && str.isNotEmpty() &&
+                lastFinishCommittedText == str &&
+                (inSameBatchDedup || inTimeWindowDedup)
+            ) {
+                lastFinishCommittedText = null
+                lastFinishCommittedInBatch = false
+                onInvalidate()
+                return true
+            }
+            lastFinishCommittedText = null
+            lastFinishCommittedInBatch = false
             if (str.isEmpty()) {
                 if (!wasComposing) {
                     deleteActiveSelection(copyToClipboard = false)
@@ -570,7 +637,7 @@ class TerminalImeBridge(
                 onInvalidate()
                 return true
             }
-            lastInputCommitAtMs = SystemClock.uptimeMillis()
+            lastInputCommitAtMs = now
             deleteActiveSelection(copyToClipboard = false)
             translator.handleCommitText(str)
             onInvalidate()
@@ -578,7 +645,8 @@ class TerminalImeBridge(
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-            lastInputCommitAtMs = SystemClock.uptimeMillis()
+            lastFinishCommittedText = null
+            lastInputCommitAtMs = clockMs()
             if (composingText.isNotEmpty() && (beforeLength > 0 || afterLength > 0)) {
                 composingText = ""
                 onInvalidate()
@@ -680,6 +748,8 @@ class TerminalImeBridge(
             }
             if (event.action == KeyEvent.ACTION_DOWN) {
                 lastInputCommitAtMs = SystemClock.uptimeMillis()
+                lastFinishCommittedText = null
+                lastFinishCommittedInBatch = false
             }
             if (event.action == KeyEvent.ACTION_DOWN &&
                 (event.keyCode == KeyEvent.KEYCODE_DEL || event.keyCode == KeyEvent.KEYCODE_FORWARD_DEL) &&
@@ -701,6 +771,7 @@ class TerminalImeBridge(
     }
 
     companion object {
+        private const val FINISH_COMMIT_DEDUP_WINDOW_MS = 150L
         private val defaultWriteExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "MarksImeWrite").apply { isDaemon = true }
         }

@@ -13,7 +13,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -40,13 +40,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -68,7 +65,6 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
@@ -179,6 +175,7 @@ fun SessionTabBar(
     onRenameSession: (Int, String) -> Unit,
     onKillSession: (Int) -> Unit,
     onOpenSettings: () -> Unit,
+    onToggleKeyboard: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val animationsEnabled = rememberAnimationsEnabled()
@@ -226,10 +223,11 @@ fun SessionTabBar(
         }
     }
 
+    val colors = MarksTheme.colors
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(MarksTheme.chrome)
+            .background(colors.chrome)
             .statusBarsPadding(),
     ) {
         Row(
@@ -286,33 +284,32 @@ fun SessionTabBar(
                         DropdownMenu(
                             expanded = menuSessionId == item.id,
                             onDismissRequest = { menuSessionId = null },
-                            shape = MarksTheme.shape,
-                            containerColor = MarksTheme.tabActive,
+                            shape = colors.shape,
+                            containerColor = colors.surfaceOverlay,
+                            border = BorderStroke(0.5.dp, colors.borderStrong),
                             tonalElevation = 0.dp,
                             shadowElevation = 0.dp,
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("重命名", color = MarksTheme.text) },
+                            MarksDropdownMenuItem(
+                                icon = MarksIconKind.Rename,
+                                label = "重命名",
                                 onClick = {
                                     menuSessionId = null
                                     renameTarget = item
                                     renameText = item.customName.ifBlank { formatSessionDisplayTitle(item) }
                                 },
                             )
-                            DropdownMenuItem(
-                                text = { Text("关闭", color = MarksTheme.text) },
+                            MarksDropdownMenuItem(
+                                icon = MarksIconKind.Close,
+                                label = "关闭",
                                 onClick = {
                                     menuSessionId = null
                                     onKillSession(item.id)
                                 },
                             )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        "关闭其他",
-                                        color = if (sessionSnapshots.size > 1) MarksTheme.text else MarksTheme.textDim,
-                                    )
-                                },
+                            MarksDropdownMenuItem(
+                                icon = MarksIconKind.CloseOthers,
+                                label = "关闭其他",
                                 enabled = sessionSnapshots.size > 1,
                                 onClick = {
                                     menuSessionId = null
@@ -332,7 +329,12 @@ fun SessionTabBar(
                 rotateOnPress = true,
                 onClick = onNewSession,
             ) {
-                PlusIcon(MarksTheme.icon)
+                MarksVectorIcon(
+                    kind = MarksIconKind.Plus,
+                    tint = colors.icon,
+                    size = MarksTheme.tabActionIconSize,
+                    strokeWidthDp = MarksTheme.tabActionIconStrokeDp,
+                )
             }
 
             Box(modifier = Modifier.padding(end = 4.dp)) {
@@ -341,19 +343,36 @@ fun SessionTabBar(
                     rotateOnPress = false,
                     onClick = { moreMenuOpen = true },
                 ) {
-                    MoreVertIcon(MarksTheme.icon)
+                    MarksVectorIcon(
+                        kind = MarksIconKind.MoreVert,
+                        tint = colors.icon,
+                        size = MarksTheme.tabActionIconSize,
+                        strokeWidthDp = MarksTheme.tabActionIconStrokeDp,
+                    )
                 }
 
                 DropdownMenu(
                     expanded = moreMenuOpen,
                     onDismissRequest = { moreMenuOpen = false },
-                    shape = MarksTheme.shape,
-                    containerColor = MarksTheme.tabActive,
+                    shape = colors.shape,
+                    containerColor = colors.surfaceOverlay,
+                    border = BorderStroke(0.5.dp, colors.borderStrong),
                     tonalElevation = 0.dp,
                     shadowElevation = 0.dp,
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("设置", color = MarksTheme.text) },
+                    MarksDropdownMenuItem(
+                        icon = MarksIconKind.Keyboard,
+                        label = SettingsSpec.quickToolbarLabels[0],
+                        onClick = {
+                            moreMenuOpen = false
+                            onToggleKeyboard()
+                        },
+                    )
+                    MarksDivider(modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
+                    MarksDropdownMenuItem(
+                        icon = MarksIconKind.Settings,
+                        label = SettingsSpec.quickToolbarLabels[1],
+                        accent = true,
                         onClick = {
                             moreMenuOpen = false
                             onOpenSettings()
@@ -365,43 +384,35 @@ fun SessionTabBar(
     }
 
     renameTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            shape = MarksTheme.shape,
-            containerColor = MarksTheme.tabActive,
-            titleContentColor = MarksTheme.text,
-            textContentColor = MarksTheme.text,
-            tonalElevation = 0.dp,
-            title = { Text("重命名会话") },
-            text = {
-                OutlinedTextField(
-                    value = renameText,
-                    onValueChange = { renameText = it },
-                    singleLine = true,
-                    label = { Text("会话名称（留空恢复动态标题）") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = MarksTheme.text,
-                        unfocusedTextColor = MarksTheme.text,
-                        focusedBorderColor = MarksTheme.accent,
-                        unfocusedBorderColor = MarksTheme.divider,
-                        focusedLabelColor = MarksTheme.accent,
-                        unfocusedLabelColor = MarksTheme.textDim,
-                        cursorColor = MarksTheme.accent,
-                    ),
-                )
+        MarksDialog(
+            icon = MarksIconKind.Rename,
+            title = "重命名会话",
+            body = "留空将恢复按前台进程动态显示标题。",
+            confirmLabel = "保存",
+            onDismiss = { renameTarget = null },
+            onConfirm = {
+                onRenameSession(target.id, renameText.trim())
+                renameTarget = null
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    onRenameSession(target.id, renameText.trim())
-                    renameTarget = null
-                }) { Text("保存", color = MarksTheme.accent) }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTarget = null }) {
-                    Text("取消", color = MarksTheme.textDim)
-                }
-            },
-        )
+        ) {
+            OutlinedTextField(
+                value = renameText,
+                onValueChange = { renameText = it },
+                singleLine = true,
+                shape = colors.shape,
+                placeholder = { Text("输入会话名称", color = colors.textDim, fontSize = 13.sp) },
+                modifier = Modifier.fillMaxWidth(),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = colors.text,
+                    unfocusedTextColor = colors.text,
+                    focusedContainerColor = colors.terminal,
+                    unfocusedContainerColor = colors.terminal,
+                    focusedBorderColor = colors.accent,
+                    unfocusedBorderColor = colors.borderStrong,
+                    cursorColor = colors.accent,
+                ),
+            )
+        }
     }
 }
 
@@ -416,6 +427,7 @@ private fun SessionTabItem(
     onLongClick: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val colors = MarksTheme.colors
     val tabWidth by animateDpAsState(
         targetValue = if (selected) MarksTheme.tabActiveWidth else MarksTheme.tabInactiveWidth,
         animationSpec = if (animationsEnabled) {
@@ -428,17 +440,17 @@ private fun SessionTabItem(
 
     val colorSpecDp = if (animationsEnabled) tween<Color>(MarksTheme.tabColorAnimDurationMs) else snap()
     val bgColorState = animateColorAsState(
-        targetValue = if (selected) MarksTheme.tabActiveBg else MarksTheme.tabInactiveBg,
+        targetValue = if (selected) colors.tabActiveBg else colors.tabInactiveBg,
         animationSpec = colorSpecDp,
         label = "tabBg",
     )
     val borderColorState = animateColorAsState(
-        targetValue = if (selected) MarksTheme.tabActiveBorder else MarksTheme.tabInactiveBorder,
+        targetValue = if (selected) colors.tabActiveBorder else colors.tabInactiveBorder,
         animationSpec = colorSpecDp,
         label = "tabBorder",
     )
     val textColor by animateColorAsState(
-        targetValue = if (selected) MarksTheme.text else MarksTheme.textDim,
+        targetValue = if (selected) colors.text else colors.textDim,
         animationSpec = colorSpecDp,
         label = "tabText",
     )
@@ -512,9 +524,9 @@ private fun SessionTabItem(
                     scaleX = s
                     scaleY = s
                 }
-                .clip(MarksTheme.shape)
+                .clip(colors.shape)
                 .drawBehind {
-                    val radiusPx = MarksTheme.cornerRadius.toPx()
+                    val radiusPx = colors.cornerRadius.toPx()
                     val strokePx = MarksTheme.tabBorderThickness.toPx()
                     val halfStroke = strokePx * 0.5f
                     drawRoundRect(
@@ -524,14 +536,14 @@ private fun SessionTabItem(
                     val phase = chargingPhaseState?.value
                     if (phase != null) {
                         val sweep = computeChargingSweepState(phase)
-                        val peakAlpha = MarksTheme.chargingFill.alpha * sweep.alphaMultiplier
+                        val peakAlpha = colors.chargingFill.alpha * sweep.alphaMultiplier
                         if (peakAlpha > 0.0005f && size.width > 0f) {
                             val halfBandPx = sweep.bandWidthFraction * 0.5f * size.width
                             val centerPx = sweep.centerFraction * size.width
                             val startX = centerPx - halfBandPx
                             val endX = centerPx + halfBandPx
-                            val peakColor = MarksTheme.chargingFill.copy(alpha = peakAlpha)
-                            val midColor = MarksTheme.chargingFill.copy(alpha = peakAlpha * 0.35f)
+                            val peakColor = colors.chargingFill.copy(alpha = peakAlpha)
+                            val midColor = colors.chargingFill.copy(alpha = peakAlpha * 0.35f)
                             drawRect(
                                 brush = Brush.horizontalGradient(
                                     0.0f to Color.Transparent,
@@ -609,7 +621,7 @@ private fun SessionTabItem(
                                 .clip(CircleShape)
                                 .drawBehind {
                                     if (closePressed) {
-                                        drawCircle(MarksTheme.closeButtonPress)
+                                        drawCircle(colors.closeButtonPress)
                                     }
                                 }
                                 .clickable(
@@ -619,7 +631,12 @@ private fun SessionTabItem(
                                     onClick = onClose,
                                 ),
                         ) {
-                            CloseIcon(MarksTheme.icon)
+                            MarksVectorIcon(
+                                kind = MarksIconKind.Close,
+                                tint = colors.icon,
+                                size = MarksTheme.tabCloseIconSize,
+                                strokeWidthDp = MarksTheme.tabCloseIconStrokeDp,
+                            )
                         }
                     }
                 }
@@ -635,6 +652,7 @@ private fun TabBarActionButton(
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val colors = MarksTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     var spinCount by remember { mutableIntStateOf(0) }
@@ -644,7 +662,7 @@ private fun TabBarActionButton(
         label = "tabActionScale",
     )
     val bgColorState = animateColorAsState(
-        targetValue = if (pressed) MarksTheme.key else Color.Transparent,
+        targetValue = if (pressed) colors.key else Color.Transparent,
         animationSpec = if (animationsEnabled) tween(MarksTheme.tabActionPressDurationMs) else snap(),
         label = "tabActionBg",
     )
@@ -681,7 +699,7 @@ private fun TabBarActionButton(
                     scaleX = s
                     scaleY = s
                 }
-                .clip(MarksTheme.shape)
+                .clip(colors.shape)
                 .drawBehind { drawRect(bgColorState.value) },
         ) {
             Box(
@@ -692,38 +710,5 @@ private fun TabBarActionButton(
                 content()
             }
         }
-    }
-}
-
-@Composable
-private fun CloseIcon(color: Color) {
-    Canvas(modifier = Modifier.size(MarksTheme.tabCloseIconSize)) {
-        val strokePx = MarksTheme.tabCloseIconStrokeDp.dp.toPx()
-        val pad = size.minDimension * 0.16f
-        drawLine(color, Offset(pad, pad), Offset(size.width - pad, size.height - pad), strokePx, StrokeCap.Round)
-        drawLine(color, Offset(size.width - pad, pad), Offset(pad, size.height - pad), strokePx, StrokeCap.Round)
-    }
-}
-
-@Composable
-private fun PlusIcon(color: Color) {
-    Canvas(modifier = Modifier.size(MarksTheme.tabActionIconSize)) {
-        val strokePx = MarksTheme.tabActionIconStrokeDp.dp.toPx()
-        val pad = size.minDimension * 0.14f
-        val midX = size.width * 0.5f
-        val midY = size.height * 0.5f
-        drawLine(color, Offset(midX, pad), Offset(midX, size.height - pad), strokePx, StrokeCap.Round)
-        drawLine(color, Offset(pad, midY), Offset(size.width - pad, midY), strokePx, StrokeCap.Round)
-    }
-}
-
-@Composable
-private fun MoreVertIcon(color: Color) {
-    Canvas(modifier = Modifier.size(MarksTheme.tabActionIconSize)) {
-        val r = MarksTheme.tabActionIconStrokeDp.dp.toPx() * 0.65f
-        val cx = size.width * 0.5f
-        drawCircle(color, radius = r, center = Offset(cx, size.height * 0.22f))
-        drawCircle(color, radius = r, center = Offset(cx, size.height * 0.50f))
-        drawCircle(color, radius = r, center = Offset(cx, size.height * 0.78f))
     }
 }

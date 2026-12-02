@@ -136,57 +136,6 @@ static int copy_dir_tree(const char *src_dir, const char *dst_dir, int depth) {
     return rc;
 }
 
-static int remove_dir_tree(const char *path, int depth) {
-    if (depth > 32) return -1;
-    struct stat st;
-    if (lstat(path, &st) != 0) return (errno == ENOENT) ? 0 : -1;
-    if (!S_ISDIR(st.st_mode)) return unlink(path);
-    DIR *d = opendir(path);
-    if (!d) return -1;
-    struct dirent *de;
-    int rc = 0;
-    while ((de = readdir(d)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        char child[PATH_MAX];
-        int cn = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
-        if (cn < 0 || (size_t)cn >= sizeof(child) || remove_dir_tree(child, depth + 1) != 0) {
-            rc = -1;
-        }
-    }
-    closedir(d);
-    if (rc == 0 && rmdir(path) != 0 && errno != ENOENT) rc = -1;
-    return rc;
-}
-
-static void recover_interrupted_persist(void) {
-    char prev_path[PATH_MAX], journal_path[PATH_MAX];
-    int pn = snprintf(prev_path, sizeof(prev_path), "%s/persist.prev", g_files_dir);
-    int jn = snprintf(journal_path, sizeof(journal_path), "%s/persist.restore-in-progress", g_files_dir);
-    if (pn < 0 || (size_t)pn >= sizeof(prev_path) ||
-        jn < 0 || (size_t)jn >= sizeof(journal_path)) {
-        return;
-    }
-    struct stat prev_st, persist_st;
-    bool has_prev = (lstat(prev_path, &prev_st) == 0);
-    bool has_persist = (lstat(g_persist_dir, &persist_st) == 0);
-    bool has_journal = (access(journal_path, F_OK) == 0);
-    if (has_prev && (!has_persist || has_journal)) {
-        fprintf(stderr, "rootd_mount: recovering interrupted persist swap from %s\n", prev_path);
-        if (has_persist && remove_dir_tree(g_persist_dir, 0) != 0) {
-            fprintf(stderr, "rootd_mount: failed removing partial %s during recovery\n", g_persist_dir);
-            return;
-        }
-        if (rename(prev_path, g_persist_dir) == 0) {
-            unlink(journal_path);
-        } else {
-            fprintf(stderr, "rootd_mount: rename %s -> %s failed: %s\n",
-                    prev_path, g_persist_dir, strerror(errno));
-        }
-    } else if (has_journal && !has_prev) {
-        unlink(journal_path);
-    }
-}
-
 static void seed_and_bind_persist(const char *rel_in_rootfs, const char *persist_name, mode_t mode) {
     char persist_path[PATH_MAX], marker[PATH_MAX], rootfs_target[PATH_MAX];
     snprintf(persist_path, sizeof(persist_path), "%s/%s", g_persist_dir, persist_name);
@@ -299,7 +248,6 @@ static int setup_container_mounts(void) {
     bind_if_exists("/dev/socket", "/dev/socket", false);
 
     // Layered user persistence directories (preserved across base rootfs rebuilds)
-    recover_interrupted_persist();
     seed_and_bind_persist("/root", "root", 0700);
     seed_and_bind_persist("/home", "home", 0755);
     seed_and_bind_persist("/usr/local", "usr_local", 0755);

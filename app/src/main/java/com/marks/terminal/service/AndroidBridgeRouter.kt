@@ -11,12 +11,27 @@ class AndroidBridgeRouter(
     private val proxyManager: ProxyEnvironmentManager,
     private val inFlightProvider: () -> Int = { 0 },
 ) : BridgeOperationHandler {
-    private val backupManager by lazy { ContainerBackupManager(context) }
     private val auditFile by lazy { File(context.filesDir, "logs/security-audit.log") }
+    private val logsHandler by lazy {
+        LogsBridgeHandler(
+            logsDirProvider = { MarksDiagnostics.logsDir() ?: File(context.filesDir, "logs") },
+            isRawIoEnabled = { MarksDiagnostics.isRawPtyRecordingEnabled() },
+            setRawIoEnabled = { enabled -> MarksDiagnostics.setRawPtyRecordingEnabled(context, enabled) },
+            ptyStatsProvider = { MarksDiagnostics.collectPtyStats() },
+            flushLogs = { MarksDiagnostics.flushSync() },
+        )
+    }
 
     override fun handle(request: BridgeRequest, binaryPayload: ByteArray): BridgeHandlerOutcome {
         val sid = request.meta["session_id"]
         return runCatching {
+            if (shouldAuditBridgeOp(request.operation, request.args)) {
+                RootSecurityManager.recordAudit(
+                    auditFile,
+                    "BRIDGE_OP",
+                    "${request.operation} ${request.args.joinToString(" ")}",
+                )
+            }
             when (request.operation) {
                 "ping" -> okText(request, "pong proto=${AndroidBridgeProtocol.VERSION}")
                 "clip_get" -> {
@@ -42,16 +57,30 @@ class AndroidBridgeRouter(
                 "net_diag" -> okText(request, BridgeClipboardAndInfo.runNetworkDiagnostics(context, proxyManager, sid), "application/json")
                 "vibrate" -> okText(request, BridgeClipboardAndInfo.handleVibrate(context, request.args))
                 "proxy" -> okText(request, proxyManager.handleCli(request.args, sid))
-                "backup" -> okText(request, backupManager.handleCli(request.args))
                 "doctor" -> okText(request, TerminalHealthMonitor.probe(context, proxyManager, sid, inFlightProvider()).second)
-                else -> err(request, "ERR_UNSUPPORTED", "Unknown operation: ${request.operation}")
+                "logs" -> okText(request, logsHandler.handleCli(request.args))
+                else -> {
+                    RootSecurityManager.recordAudit(
+                        auditFile,
+                        "BRIDGE_REJECTED",
+                        "unsupported ${request.operation} ${request.args}",
+                    )
+                    err(request, "ERR_UNSUPPORTED", "Unknown operation: ${request.operation}")
+                }
             }
         }.getOrElse { t ->
             val msg = t.message ?: t.javaClass.simpleName
             if (msg.contains("unauthorized") || msg.contains("traversal") || msg.contains("escapes")) {
                 RootSecurityManager.recordAudit(auditFile, "BRIDGE_REJECTED", "${request.operation} ${request.args}: $msg")
             }
-            err(request, "ERR_BAD_REQUEST", msg)
+            val code = when {
+                msg.startsWith("ERR_BUSY") -> "ERR_BUSY"
+                msg.startsWith("ERR_UI_BACKGROUND") -> "ERR_UI_BACKGROUND"
+                msg.startsWith("ERR_UI_UNAVAILABLE") -> "ERR_UI_UNAVAILABLE"
+                msg.startsWith("ERR_TIMEOUT") -> "ERR_TIMEOUT"
+                else -> "ERR_BAD_REQUEST"
+            }
+            err(request, code, msg)
         }
     }
 
@@ -63,4 +92,13 @@ class AndroidBridgeRouter(
 
     private fun err(req: BridgeRequest, code: String, msg: String): BridgeHandlerOutcome =
         BridgeHandlerOutcome(BridgeResponse(request_id = req.request_id, ok = false, error_code = code, message = msg))
+
+    private fun shouldAuditBridgeOp(op: String, args: List<String>): Boolean = when (op) {
+        "proxy", "file_copy", "clip_get" -> true
+        "logs" -> {
+            val sub = args.firstOrNull()?.trim()
+            sub == "io" || sub == "clear"
+        }
+        else -> false
+    }
 }

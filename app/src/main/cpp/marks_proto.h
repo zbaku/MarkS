@@ -53,6 +53,10 @@ static inline int marks_write_all(int fd, const void *buf, size_t len) {
             }
             return -1;
         }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
         off += (size_t)n;
     }
     return 0;

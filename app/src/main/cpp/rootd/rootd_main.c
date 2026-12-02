@@ -39,6 +39,30 @@ pid_t g_holder_pid = -1;
 volatile int g_terminate = 0;
 volatile int g_sigchld = 0;
 
+#define ROOTD_MAX_HOSTEXEC_WORKERS 32
+static pid_t g_hostexec_pids[ROOTD_MAX_HOSTEXEC_WORKERS];
+static int g_hostexec_active = 0;
+
+static void track_hostexec_pid(pid_t pid) {
+    for (int i = 0; i < ROOTD_MAX_HOSTEXEC_WORKERS; i++) {
+        if (g_hostexec_pids[i] <= 0) {
+            g_hostexec_pids[i] = pid;
+            g_hostexec_active++;
+            return;
+        }
+    }
+}
+
+static void reap_child_pid(pid_t pid) {
+    for (int i = 0; i < ROOTD_MAX_HOSTEXEC_WORKERS; i++) {
+        if (g_hostexec_pids[i] == pid) {
+            g_hostexec_pids[i] = 0;
+            if (g_hostexec_active > 0) g_hostexec_active--;
+            return;
+        }
+    }
+}
+
 static void on_sigchld(int sig) { (void)sig; g_sigchld = 1; }
 static void on_sigterm(int sig) { (void)sig; g_terminate = 1; }
 
@@ -129,6 +153,7 @@ static void handle_rootd_client(int cfd) {
         const char *cmd = line + 5;
         pid_t p = fork();
         if (p == 0) {
+            rootd_set_socket_timeouts(cfd, 0, 0);
             if (setns(g_mnt_ns_fd, CLONE_NEWNS) < 0) _exit(120);
             if (chroot(g_rootfs) < 0) _exit(121);
             (void)chdir("/root");
@@ -253,6 +278,7 @@ int main(int argc, char **argv) {
             g_sigchld = 0;
             pid_t p;
             while ((p = waitpid(-1, NULL, WNOHANG)) > 0) {
+                reap_child_pid(p);
                 if (p == g_holder_pid) g_terminate = 1;
             }
             if (g_terminate) break;
@@ -266,8 +292,12 @@ int main(int argc, char **argv) {
         if (pfds[0].revents & POLLIN) {
             int cfd = accept4(rootd_fd, NULL, NULL, SOCK_CLOEXEC);
             if (cfd >= 0) {
-                if (rootd_verify_app_peer(cfd)) handle_rootd_client(cfd);
-                else close(cfd);
+                if (rootd_verify_app_peer(cfd)) {
+                    rootd_set_socket_timeouts(cfd, 4000, 4000);
+                    handle_rootd_client(cfd);
+                } else {
+                    close(cfd);
+                }
             }
         }
         if (pfds[1].revents & POLLIN) {
@@ -275,11 +305,25 @@ int main(int argc, char **argv) {
             if (cfd >= 0) {
                 pid_t ppid = -1;
                 if (rootd_verify_container_peer(cfd, &ppid)) {
-                    pid_t w = fork();
-                    if (w == 0) {
-                        close(rootd_fd); close(host_fd);
-                        rootd_handle_host_exec_worker(cfd, ppid);
-                        _exit(0);
+                    if (g_hostexec_active >= ROOTD_MAX_HOSTEXEC_WORKERS) {
+                        pid_t wp;
+                        while ((wp = waitpid(-1, NULL, WNOHANG)) > 0) {
+                            reap_child_pid(wp);
+                            if (wp == g_holder_pid) g_terminate = 1;
+                        }
+                    }
+                    if (g_hostexec_active >= ROOTD_MAX_HOSTEXEC_WORKERS) {
+                        rootd_audit_write("HOSTEXEC_BUSY", ppid, "worker limit 32 reached");
+                    } else {
+                        rootd_set_socket_timeouts(cfd, 4000, 4000);
+                        pid_t w = fork();
+                        if (w == 0) {
+                            close(rootd_fd); close(host_fd);
+                            rootd_handle_host_exec_worker(cfd, ppid);
+                            _exit(0);
+                        } else if (w > 0) {
+                            track_hostexec_pid(w);
+                        }
                     }
                 } else {
                     rootd_audit_write("HOSTEXEC_DENIED_PEER", ppid, "invalid peer uid/ns");

@@ -24,6 +24,7 @@ class SessionLifecycleManagerTest {
         private var nextId = 1
         val sessions = LinkedHashMap<Int, RootdSessionInfo>()
         val fgInfo = LinkedHashMap<Int, ForegroundInfo>()
+        var failNextKill = false
 
         override suspend fun listSessions(): List<RootdSessionInfo> = sessions.values.toList()
 
@@ -39,11 +40,13 @@ class SessionLifecycleManagerTest {
         override suspend fun queryForegroundInfo(id: Int): ForegroundInfo? = fgInfo[id]
 
         override suspend fun killSession(id: Int) {
+            if (failNextKill) {
+                failNextKill = false
+                throw IllegalStateException("simulated kill timeout")
+            }
             sessions.remove(id)
             fgInfo.remove(id)
         }
-
-        override suspend fun resizeSession(id: Int, cols: Int, rows: Int, widthPx: Int, heightPx: Int) = Unit
     }
 
     @Test
@@ -386,5 +389,225 @@ class SessionLifecycleManagerTest {
         assertEquals(SessionReconnectOutcome.AlreadyAttached, outcome)
         assertEquals(1, attachCalls)
         assertEquals(listOf(150L), delays)
+    }
+
+    @Test
+    fun setActiveSession_usesSingleCachedMarkActiveApplyInsteadOfRepeatedCommits() {
+        val backing = LinkedHashMap<String, Any?>()
+        var getStringReads = 0
+        var applyCalls = 0
+        var commitCalls = 0
+        val countingPrefs = object : SharedPreferences {
+            override fun getAll(): MutableMap<String, *> = LinkedHashMap(backing)
+            override fun getString(key: String?, defValue: String?): String? {
+                if (key == "session_meta_snapshot_v1") getStringReads++
+                return backing[key] as? String ?: defValue
+            }
+            @Suppress("UNCHECKED_CAST")
+            override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+                backing[key] as? MutableSet<String> ?: defValues
+            override fun getInt(key: String?, defValue: Int): Int = backing[key] as? Int ?: defValue
+            override fun getLong(key: String?, defValue: Long): Long = backing[key] as? Long ?: defValue
+            override fun getFloat(key: String?, defValue: Float): Float = backing[key] as? Float ?: defValue
+            override fun getBoolean(key: String?, defValue: Boolean): Boolean = backing[key] as? Boolean ?: defValue
+            override fun contains(key: String?): Boolean = backing.containsKey(key)
+            override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+                private val pending = LinkedHashMap<String, Any?>()
+                private val removals = HashSet<String>()
+                private var clear = false
+                override fun putString(key: String?, value: String?) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) { removals.remove(key); pending[key] = values } }
+                override fun putInt(key: String?, value: Int) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putLong(key: String?, value: Long) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putFloat(key: String?, value: Float) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) { removals.remove(key); pending[key] = value } }
+                override fun remove(key: String?) = apply { if (key != null) { pending.remove(key); removals.add(key) } }
+                override fun clear() = apply { clear = true; pending.clear(); removals.clear() }
+                private fun flush() {
+                    if (clear) backing.clear()
+                    removals.forEach { backing.remove(it) }
+                    backing.putAll(pending)
+                }
+                override fun commit(): Boolean { commitCalls++; flush(); return true }
+                override fun apply() { applyCalls++; flush() }
+            }
+            override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+            override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        }
+
+        val store = SharedPreferencesSessionMetaStore(countingPrefs)
+        store.put(SessionMeta(uuid = "u-1", customName = "Primary", pinned = true, lastCwd = "/srv"))
+        var nowMs = 5000L
+        val mgr = SessionLifecycleManager(
+            backend = FakeDaemonBackend(),
+            metaStore = store,
+            clockMs = { nowMs },
+        )
+        mgr.reconcile(
+            listOf(
+                RootdSessionInfo(1, "u-1", 10, 80, 24, true, 0, 0, 0L, "Primary"),
+                RootdSessionInfo(2, "u-2", 11, 80, 24, true, 0, 0, 0L, "bash"),
+            ),
+            emptyMap(),
+        )
+        val readsBefore = getStringReads
+        val appliesBefore = applyCalls
+        val commitsBefore = commitCalls
+
+        nowMs = 9999L
+        assertTrue(mgr.setActiveSession(1))
+        nowMs = 10001L
+        assertTrue(mgr.setActiveSession(2))
+
+        // Cached snapshot avoids repeated JSON parses; each setActiveSession triggers 1 apply() and 0 commit()s.
+        assertEquals(readsBefore, getStringReads)
+        assertEquals(appliesBefore + 2, applyCalls)
+        assertEquals(commitsBefore, commitCalls)
+        assertEquals("u-2", store.getLastActiveUuid())
+        assertEquals(10001L, store.get("u-2")?.lastActiveAtMs)
+        assertEquals("Primary", store.get("u-1")?.customName)
+        assertEquals(9999L, store.get("u-1")?.lastActiveAtMs)
+        assertTrue(store.get("u-1")?.pinned == true)
+    }
+
+    @Test
+    fun killSession_rollsBackClosingStateWhenBackendThrows() = runBlocking {
+        val backend = FakeDaemonBackend()
+        val store = InMemorySessionMetaStore()
+        val mgr = SessionLifecycleManager(backend, store)
+
+        val c1 = mgr.createSession(80, 24, "s1")
+        val c2 = mgr.createSession(80, 24, "s2")
+        backend.failNextKill = true
+
+        val err = runCatching { mgr.killSession(c1.id) }.exceptionOrNull()
+        assertTrue("Expected IllegalStateException, got $err", err is IllegalStateException)
+        val rec1 = mgr.getRecord(c1.id)!!
+        assertNotEquals(SessionState.CLOSING, rec1.state)
+        assertTrue(rec1.isAlive)
+        assertTrue(backend.sessions.containsKey(c1.id))
+
+        val killed = mgr.killSession(c1.id)
+        assertTrue(killed is SessionLifecycleEvent.SessionKilled)
+        assertNull(mgr.getRecord(c1.id))
+        assertEquals(c2.id, mgr.activeSessionId)
+    }
+
+    @Test
+    fun attachOrReuseSession_replacesDeadOrUuidMismatchedSessionAndReusesLiveMatch() {
+        data class FakeVt(val tag: String, var alive: Boolean, var closed: Boolean = false)
+
+        val sessionMap = LinkedHashMap<Int, FakeVt>()
+        val uuidMap = LinkedHashMap<Int, String>()
+        val dead = FakeVt("dead", alive = false)
+        sessionMap[1] = dead
+        uuidMap[1] = "uuid-a"
+
+        var created = 0
+        val attached1 = attachOrReuseSession(
+            id = 1,
+            uuid = "uuid-a",
+            sessionMap = sessionMap,
+            sessionUuidMap = uuidMap,
+            isAlive = { it.alive },
+            closeSession = { it.closed = true },
+            attachNew = { created++; FakeVt("fresh-$created", alive = true) },
+        )
+        assertTrue(dead.closed)
+        assertEquals("fresh-1", attached1?.tag)
+
+        val reused = attachOrReuseSession(
+            id = 1,
+            uuid = "uuid-a",
+            sessionMap = sessionMap,
+            sessionUuidMap = uuidMap,
+            isAlive = { it.alive },
+            closeSession = { it.closed = true },
+            attachNew = { created++; FakeVt("fresh-$created", alive = true) },
+        )
+        assertEquals("fresh-1", reused?.tag)
+        assertEquals(1, created)
+
+        val replaced = attachOrReuseSession(
+            id = 1,
+            uuid = "uuid-b",
+            sessionMap = sessionMap,
+            sessionUuidMap = uuidMap,
+            isAlive = { it.alive },
+            closeSession = { it.closed = true },
+            attachNew = { created++; FakeVt("fresh-$created", alive = true) },
+        )
+        assertTrue(attached1!!.closed)
+        assertEquals("fresh-2", replaced?.tag)
+        assertEquals("uuid-b", uuidMap[1])
+    }
+
+    @Test
+    fun launchExclusiveOp_neverDoubleUnlocksOnCancelPreCancelledScopeOrConcurrentChurn() = runBlocking {
+        val mutex = kotlinx.coroutines.sync.Mutex()
+        var busyNotices = 0
+        val busyHistory = ArrayList<Boolean>()
+
+        // Pre-cancelled scope must neither lock nor leak busy state.
+        val deadScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Job().apply { cancel() })
+        assertFalse(
+            launchExclusiveOp(
+                scope = deadScope,
+                mutex = mutex,
+                onBusy = { busyNotices++ },
+                onBusyChanged = { busyHistory += it },
+                block = {},
+            ),
+        )
+        assertFalse(mutex.isLocked)
+        assertTrue(busyHistory.none { it })
+
+        // Cancellation inside running block must release mutex exactly once.
+        val liveScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        assertTrue(
+            launchExclusiveOp(
+                scope = liveScope,
+                mutex = mutex,
+                onBusy = { busyNotices++ },
+                onBusyChanged = { busyHistory += it },
+                block = {
+                    started.complete(Unit)
+                    delay(5000L)
+                },
+            ),
+        )
+        started.await()
+        assertFalse(
+            launchExclusiveOp(
+                scope = liveScope,
+                mutex = mutex,
+                onBusy = { busyNotices++ },
+                onBusyChanged = { busyHistory += it },
+                block = {},
+            ),
+        )
+        assertEquals(1, busyNotices)
+
+        liveScope.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.cancel() }
+        liveScope.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.join() }
+        assertFalse(mutex.isLocked)
+        assertEquals(false, busyHistory.lastOrNull())
+
+        // Subsequent acquisition succeeds cleanly.
+        val nextScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        val ran = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        assertTrue(
+            launchExclusiveOp(
+                scope = nextScope,
+                mutex = mutex,
+                onBusy = { busyNotices++ },
+                onBusyChanged = { busyHistory += it },
+                block = { ran.complete(true) },
+            ),
+        )
+        assertTrue(ran.await())
+        nextScope.coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.join() }
+        assertFalse(mutex.isLocked)
     }
 }

@@ -14,7 +14,7 @@ static void on_write_pty(GhosttyTerminal terminal, void *userdata,
     pthread_mutex_lock(&s->write_lock);
     if (s->sock_fd >= 0) {
         had_sock = true;
-        wrc = vt_write_all_fd(s->sock_fd, data, len);
+        wrc = vt_write_session(s, data, len);
     }
     pthread_mutex_unlock(&s->write_lock);
     if (had_sock && wrc < 0) {
@@ -49,9 +49,15 @@ static bool on_size_report(GhosttyTerminal terminal, void *userdata,
 
 static bool on_color_scheme(GhosttyTerminal terminal, void *userdata,
                             GhosttyColorScheme *out_scheme) {
-    (void)terminal; (void)userdata;
+    (void)terminal;
+    marks_vt_session_t *s = (marks_vt_session_t *)userdata;
     if (!out_scheme) return false;
-    *out_scheme = GHOSTTY_COLOR_SCHEME_DARK;
+    if (s && s->has_theme) {
+        int luma = 299 * (int)s->theme_bg.r + 587 * (int)s->theme_bg.g + 114 * (int)s->theme_bg.b;
+        *out_scheme = (luma > 127500) ? GHOSTTY_COLOR_SCHEME_LIGHT : GHOSTTY_COLOR_SCHEME_DARK;
+    } else {
+        *out_scheme = GHOSTTY_COLOR_SCHEME_DARK;
+    }
     return true;
 }
 

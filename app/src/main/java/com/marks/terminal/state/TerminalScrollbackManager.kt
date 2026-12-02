@@ -349,10 +349,23 @@ class TerminalScrollbackManager(
         else -> CompressOutcome.UNSUPPORTED
     }
 
-    private fun sanitizeUuid(uuid: String): String = uuid.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+    private fun sanitizeUuid(uuid: String): String {
+        if (uuid.isNotEmpty() && CLEAN_UUID_REGEX.matches(uuid)) return uuid
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(uuid.toByteArray(Charsets.UTF_8))
+        val hex = buildString(32) {
+            for (i in 0 until 16) {
+                val b = digest[i].toInt() and 0xFF
+                append(HEX_CHARS[b ushr 4])
+                append(HEX_CHARS[b and 0x0F])
+            }
+        }
+        return "u_$hex"
+    }
 
     companion object {
         private const val TAG = "TerminalScrollback"
+        private val CLEAN_UUID_REGEX = Regex("^[a-zA-Z0-9-]+$")
+        private const val HEX_CHARS = "0123456789abcdef"
         const val DEFAULT_RING_BYTES = 8L * 1024L * 1024L
         const val DEFAULT_SOFT_BUDGET_BYTES = 16L * 1024L * 1024L
         const val DEFAULT_HARD_CAP_BYTES = 32L * 1024L * 1024L

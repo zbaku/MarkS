@@ -2,12 +2,15 @@ package com.marks.terminal.service
 
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.File
 
 class BridgeClipboardAndInfoTest {
@@ -57,5 +60,23 @@ class BridgeClipboardAndInfoTest {
         assertFalse(encoded.contains("ssaid", ignoreCase = true))
         assertFalse(encoded.contains("serial", ignoreCase = true))
         assertTrue(encoded.contains("\"model\":\"Pixel Test\""))
+    }
+
+    @Test
+    fun imageDecodeGuards_enforceBoundedReadStrictPngHeaderAndPixelCap() {
+        val validPngPrefix = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00)
+        val spoofedPrefix = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x00, 0x00, 0x00, 0x00, 0x00)
+        assertTrue(BridgeClipboardAndInfo.isStrictPngHeader(validPngPrefix))
+        assertFalse(BridgeClipboardAndInfo.isStrictPngHeader(spoofedPrefix))
+        assertFalse(BridgeClipboardAndInfo.isStrictPngHeader(byteArrayOf(0x89.toByte(), 0x50, 0x4E)))
+
+        assertTrue(BridgeClipboardAndInfo.isImageDimensionsWithinCap(4000, 4000))
+        assertFalse(BridgeClipboardAndInfo.isImageDimensionsWithinCap(4001, 4000))
+        assertFalse(BridgeClipboardAndInfo.isImageDimensionsWithinCap(100_000, 100_000))
+        assertFalse(BridgeClipboardAndInfo.isImageDimensionsWithinCap(0, 100))
+
+        val payload = ByteArray(1024) { (it and 0x7F).toByte() }
+        assertArrayEquals(payload, BridgeClipboardAndInfo.readBoundedBytes(ByteArrayInputStream(payload), 1024))
+        assertNull(BridgeClipboardAndInfo.readBoundedBytes(ByteArrayInputStream(payload), 1023))
     }
 }

@@ -9,12 +9,73 @@ import android.graphics.RectF
 import android.graphics.RenderNode
 import android.graphics.Shader
 import android.graphics.Typeface
+import com.marks.terminal.vt.CursorEffect
 import com.marks.terminal.vt.GhosttyNative
+import com.marks.terminal.vt.ResolvedThemeTokens
 import com.marks.terminal.vt.TerminalSnapshot
+import com.marks.terminal.vt.TerminalTheme
+import com.marks.terminal.vt.ThemeAppearance
+import kotlin.math.PI
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+
+data class CursorVisualState(
+    val colorArgb: Int,
+    val alpha: Float,
+    val glowRadiusDp: Float,
+)
+
+/**
+ * Pure time-based evaluator for the 5 cursor effects from docs/MarkS 终端主题.html.
+ */
+object CursorEffectEvaluator {
+    fun evaluate(
+        effect: CursorEffect,
+        elapsedMs: Long,
+        accentArgb: Int,
+        palette16: List<Int>,
+    ): CursorVisualState {
+        return when (effect) {
+            CursorEffect.NONE -> CursorVisualState(accentArgb, 1f, 0f)
+            CursorEffect.BLINK -> {
+                val mod = ((elapsedMs % 1100L) + 1100L) % 1100L
+                CursorVisualState(accentArgb, if (mod < 550L) 1f else 0f, 0f)
+            }
+            CursorEffect.BREATHE -> {
+                val mod = ((elapsedMs % 2400L) + 2400L) % 2400L
+                val wave = (0.5 * (1.0 + cos(2.0 * PI * (mod / 2400.0)))).toFloat()
+                CursorVisualState(accentArgb, 0.2f + 0.8f * wave, 0f)
+            }
+            CursorEffect.GLOW -> {
+                val mod = ((elapsedMs % 3600L) + 3600L) % 3600L
+                val wave = (0.5 * (1.0 - cos(2.0 * PI * (mod / 3600.0)))).toFloat()
+                CursorVisualState(accentArgb, 1f, 1f + 13f * wave)
+            }
+            CursorEffect.RAINBOW -> {
+                if (palette16.size < 16) return CursorVisualState(accentArgb, 1f, 10f)
+                val stops = intArrayOf(
+                    palette16[9],
+                    palette16[11],
+                    palette16[10],
+                    palette16[14],
+                    palette16[12],
+                    palette16[13],
+                    palette16[9],
+                )
+                val mod = ((elapsedMs % 7000L) + 7000L) % 7000L
+                val pos = (mod / 7000.0f) * 6f
+                val idx = pos.toInt().coerceIn(0, 5)
+                val frac = (pos - idx).coerceIn(0f, 1f)
+                val col = TerminalTheme.mixArgb(stops[idx], stops[idx + 1], frac)
+                CursorVisualState(col, 1f, 10f)
+            }
+        }
+    }
+}
 
 /**
  * Open-addressed primitive cache for BMP wide glyph advances keyed by `(codepoint shl 2) or styleBits`.
@@ -179,24 +240,23 @@ class TerminalCanvasRenderer(
     private var rowBatchChars = CharArray(512)
     private val singleCharBuf = CharArray(1)
     private val bgPaint = Paint()
-    private val selSpanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0x455BA8FF }
+    private val selSpanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0x455B9DFF }
     private val boldTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     private val italicTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.ITALIC)
     private val boldItalicTypeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD_ITALIC)
     private val decorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val searchPaint = Paint()
     private val scrollBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x24FFFFFF }
     private val scrollBarRect = RectF()
     private val composingUnderlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE; strokeWidth = 3f; color = 0xFF5BA8FF.toInt()
+        style = Paint.Style.STROKE; strokeWidth = 3f; color = 0xFF5B9DFF.toInt()
     }
-    private val composingPillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xEE181B22.toInt() }
+    private val composingPillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xEE0E0E0E.toInt() }
     private val composingPillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = 0x36FFFFFF }
     private val composingPillRect = RectF()
-    private val handleStemPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xFF5BA8FF.toInt() }
+    private val handleStemPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xFF5B9DFF.toInt() }
     private val handleDropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val handleHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0x365BA8FF }
+    private val handleHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0x365B9DFF }
     private val handlePath = Path()
     private val handleArcRect = RectF()
     private val selSpanRect = RectF()
@@ -207,6 +267,27 @@ class TerminalCanvasRenderer(
     private val rowDirtyTracker = RowDirtyTracker()
     private var rowNodes: Array<RenderNode?> = emptyArray()
     private var appliedTypefaceKey = -1
+    // Text/cursor color over the selection highlight; re-derived per frame from the background lightness.
+    private var selectionFg = 0xFFFFFFFF.toInt()
+    private var handleDropTopColor = 0xFF79C1FF.toInt()
+    private var handleDropBotColor = 0xFF3C8DF2.toInt()
+    private var appliedThemeTokens: ResolvedThemeTokens? = null
+
+    fun applyThemeAppearance(appearance: ThemeAppearance) {
+        val tokens = appearance.tokens
+        if (appliedThemeTokens == tokens) return
+        appliedThemeTokens = tokens
+        selSpanPaint.color = tokens.selection
+        composingUnderlinePaint.color = tokens.accent
+        composingPillBgPaint.color = (tokens.tabActive and 0x00FFFFFF) or (0xEE shl 24)
+        composingPillBorderPaint.color = (tokens.divider and 0x00FFFFFF) or (0xCC shl 24)
+        handleStemPaint.color = tokens.accent
+        handleHaloPaint.color = (tokens.accent and 0x00FFFFFF) or (0x36 shl 24)
+        handleDropTopColor = TerminalTheme.mixArgb(tokens.accent, 0xFFFFFFFF.toInt(), 0.25f)
+        handleDropBotColor = TerminalTheme.mixArgb(tokens.accent, 0xFF000000.toInt(), 0.15f)
+        scrollBarPaint.color = (tokens.text and 0x00FFFFFF) or (0x38 shl 24)
+        loupeRenderer.applyThemeTokens(tokens)
+    }
 
     fun invalidateRenderCache() {
         rowDirtyTracker.invalidate()
@@ -231,17 +312,26 @@ class TerminalCanvasRenderer(
         baselineOffset: Float,
         density: Float,
         composingText: String,
-        searchHighlights: IntArray?,
         selectionAnchor: SelectionAnchorRect,
         previewHighlightOnly: Boolean,
         gridOriginY: Float = 0f,
+        themeAppearance: ThemeAppearance = ThemeAppearance(),
+        cursorAnimElapsedMs: Long = 0L,
+        animationsEnabled: Boolean = true,
     ) {
-        if (snap == null) { canvas.drawColor(0xFF000000.toInt()); return }
+        applyThemeAppearance(themeAppearance)
+        if (snap == null) {
+            canvas.drawColor(themeAppearance.effectiveBackground)
+            return
+        }
         appliedTypefaceKey = -1
         wideGlyphWidthCache.ensureTextSize(textPaint.textSize)
 
-        val defBg = if (snap.defaultBgArgb != 0) snap.defaultBgArgb else 0xFF000000.toInt()
+        val defBg = if (snap.defaultBgArgb != 0) snap.defaultBgArgb else themeAppearance.effectiveBackground
         canvas.drawColor(defBg)
+        // Chrome colors that sit on the theme background: flip to dark-on-light for light color schemes.
+        val lightBg = TerminalTheme.isLight(defBg)
+        selectionFg = if (lightBg) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
 
         val shiftY = computeCursorAnchorShiftY(
             snapRows = snap.rows,
@@ -263,11 +353,9 @@ class TerminalCanvasRenderer(
             if (rowBatchChars.size < snap.cols) rowBatchChars = CharArray(snap.cols)
             val firstVis = max(0, floor((-totalY) / cellH).toInt())
             val lastVis = min(snap.rows - 1, ceil((viewHeight - totalY) / cellH).toInt())
-            val hasSearch = searchHighlights != null && searchHighlights.size >= 5
             val useRowCache = canvas.isHardwareAccelerated &&
                 !previewHighlightOnly &&
                 !snap.hasSelection &&
-                !hasSearch &&
                 cellH == floor(cellH)
 
             if (useRowCache) {
@@ -316,7 +404,6 @@ class TerminalCanvasRenderer(
                 for (r in firstVis..lastVis) {
                     drawRowBackgroundSpans(canvas, snap, r, cellW, cellH, defBg, density, rowTop = r * cellH, hasSnapSel = hasSnapSel)
                 }
-                drawSearchHighlights(canvas, searchHighlights, snap.rows, snap.cols, cellW, cellH)
                 if (previewHighlightOnly && selectionAnchor.hasSelection) {
                     val r = 2.5f * density
                     selSpanRect.set(
@@ -336,7 +423,21 @@ class TerminalCanvasRenderer(
             }
         }
 
-        drawCursorAndComposing(canvas, snap, viewWidth, cellW, cellH, baselineOffset, composingText, density, totalY, defBg)
+        drawCursorAndComposing(
+            canvas = canvas,
+            snap = snap,
+            viewWidth = viewWidth,
+            cw = cellW,
+            ch = cellH,
+            baselineOffset = baselineOffset,
+            composingText = composingText,
+            dp = density,
+            canvasOriginY = totalY,
+            defBg = defBg,
+            themeAppearance = themeAppearance,
+            cursorAnimElapsedMs = cursorAnimElapsedMs,
+            animationsEnabled = animationsEnabled,
+        )
         if (totalY != 0f) canvas.restore()
         drawScrollbar(canvas, snap, viewWidth, viewHeight)
         if (selectionAnchor.hasSelection) {
@@ -413,24 +514,6 @@ class TerminalCanvasRenderer(
         return (effFlags and GhosttyNative.SNAP_FLAG_SELECTED) != 0
     }
 
-    private fun drawSearchHighlights(canvas: Canvas, highlights: IntArray?, snapRows: Int, snapCols: Int, cw: Float, ch: Float) {
-        if (highlights == null || highlights.size < 5 || snapCols <= 0 || snapRows <= 0) return
-        var i = 0
-        while (i + 4 < highlights.size) {
-            val x0 = highlights[i].coerceIn(0, snapCols - 1)
-            val y0 = highlights[i + 1].coerceIn(0, snapRows - 1)
-            val x1 = highlights[i + 2].coerceIn(0, snapCols - 1)
-            val y1 = highlights[i + 3].coerceIn(0, snapRows - 1)
-            searchPaint.color = if (highlights[i + 4] != 0) 0x88FBBF24.toInt() else 0x445BA8FF
-            for (r in y0..y1) {
-                val cs = if (r == y0) x0 else 0
-                val ce = if (r == y1) x1 + 1 else snapCols
-                if (ce > cs) canvas.drawRect(cs * cw, r * ch, ce * cw, (r + 1) * ch, searchPaint)
-            }
-            i += 5
-        }
-    }
-
     private fun drawRowForegroundAndDecor(
         canvas: Canvas,
         snap: TerminalSnapshot,
@@ -474,7 +557,7 @@ class TerminalCanvasRenderer(
             } else {
                 false
             }
-            if (selected) fg = 0xFFFFFFFF.toInt()
+            if (selected) fg = selectionFg
 
             val spanW = if (wide == GhosttyNative.CELL_WIDE_WIDE) cw * 2f else cw
             val cpOrPool = snap.cellCodepointOrPool(r, c)
@@ -574,8 +657,19 @@ class TerminalCanvasRenderer(
     }
 
     private fun drawCursorAndComposing(
-        canvas: Canvas, snap: TerminalSnapshot, viewWidth: Int, cw: Float, ch: Float,
-        baselineOffset: Float, composingText: String, dp: Float, canvasOriginY: Float, defBg: Int,
+        canvas: Canvas,
+        snap: TerminalSnapshot,
+        viewWidth: Int,
+        cw: Float,
+        ch: Float,
+        baselineOffset: Float,
+        composingText: String,
+        dp: Float,
+        canvasOriginY: Float,
+        defBg: Int,
+        themeAppearance: ThemeAppearance,
+        cursorAnimElapsedMs: Long,
+        animationsEnabled: Boolean,
     ) {
         val cx = snap.cursorX; val cy = snap.cursorY
         if (!snap.cursorVisible || cx !in 0 until snap.cols || cy !in 0 until snap.rows) return
@@ -583,56 +677,94 @@ class TerminalCanvasRenderer(
         val cellFlags = snap.cellFlags(cy, cx)
         val cellWide = (cellFlags ushr GhosttyNative.SNAP_FLAG_WIDE_SHIFT) and 0x3
         val cWidth = if (cellWide == GhosttyNative.CELL_WIDE_WIDE || snap.cursorWideTail) cw * 2f else cw
-        val baseCursorColor = if (snap.cursorColorArgb != 0) snap.cursorColorArgb else 0xFFE2E6ED.toInt()
+        val baseCursorColor = if (snap.cursorColorArgb != 0) snap.cursorColorArgb else themeAppearance.tokens.accent
+        val effectiveEffect = if (animationsEnabled) themeAppearance.cursorEffect else CursorEffect.NONE
+        val visual = CursorEffectEvaluator.evaluate(
+            effect = effectiveEffect,
+            elapsedMs = cursorAnimElapsedMs,
+            accentArgb = baseCursorColor,
+            palette16 = themeAppearance.theme.palette,
+        )
         val inlineComposing = composingText.isNotEmpty() && cLeft + composingTextPaint.measureText(composingText) <= viewWidth
 
         if (inlineComposing) {
             val textW = composingTextPaint.measureText(composingText)
-            composingTextPaint.color = snap.defaultFgArgb
+            composingTextPaint.color = themeAppearance.tokens.text
             composingUnderlinePaint.strokeWidth = max(2f, ch * 0.07f)
             bgPaint.color = resolveBaseCellBg(snap, cy, cx, cellFlags)
             canvas.drawRect(cLeft, cTop, cLeft + textW, cTop + ch, bgPaint)
             canvas.drawText(composingText, cLeft, cTop + baselineOffset, composingTextPaint)
             canvas.drawLine(cLeft, cTop + ch - max(1.5f, ch * 0.06f), cLeft + textW, cTop + ch - max(1.5f, ch * 0.06f), composingUnderlinePaint)
-            val barW = max(2.5f, 1.6f * dp)
-            val barX = (cLeft + textW).coerceAtMost(max(0f, viewWidth - barW))
-            cursorPaint.color = baseCursorColor
-            cursorPaint.style = Paint.Style.FILL
-            canvas.drawRect(barX, cTop, barX + barW, cTop + ch, cursorPaint)
+            if (visual.alpha > 0.01f) {
+                val barW = max(2f * dp, cw * 0.14f)
+                val barX = (cLeft + textW).coerceAtMost(max(0f, viewWidth - barW))
+                cursorPaint.color = visual.colorArgb
+                cursorPaint.alpha = (visual.alpha * 255f).roundToInt().coerceIn(0, 255)
+                cursorPaint.style = Paint.Style.FILL
+                if (visual.glowRadiusDp > 0f) {
+                    cursorPaint.setShadowLayer(visual.glowRadiusDp * dp, 0f, 0f, visual.colorArgb)
+                }
+                canvas.drawRect(barX, cTop, barX + barW, cTop + ch, cursorPaint)
+                cursorPaint.clearShadowLayer()
+                cursorPaint.alpha = 255
+            }
             return
         }
 
-        val cursorSelected = isCellSelected(snap, cy, cx)
-        cursorPaint.color = if (cursorSelected) 0xFFFFFFFF.toInt() else baseCursorColor
-        when (snap.cursorStyle) {
-            GhosttyNative.CURSOR_BAR -> { cursorPaint.style = Paint.Style.FILL; canvas.drawRect(cLeft, cTop, cLeft + max(3f, cw * 0.14f), cTop + ch, cursorPaint) }
-            GhosttyNative.CURSOR_UNDERLINE -> { cursorPaint.style = Paint.Style.FILL; canvas.drawRect(cLeft, cTop + ch - max(3f, ch * 0.12f), cLeft + cWidth, cTop + ch, cursorPaint) }
-            GhosttyNative.CURSOR_BLOCK_HOLLOW -> { cursorPaint.style = Paint.Style.STROKE; cursorPaint.strokeWidth = 2f; canvas.drawRect(cLeft + 1f, cTop + 1f, cLeft + cWidth - 1f, cTop + ch - 1f, cursorPaint) }
-            else -> if (cursorSelected) {
-                cursorPaint.style = Paint.Style.STROKE; cursorPaint.strokeWidth = max(2f, 1.4f * dp)
-                canvas.drawRect(cLeft + 1f, cTop + 1f, cLeft + cWidth - 1f, cTop + ch - 1f, cursorPaint)
-            } else {
-                cursorPaint.style = Paint.Style.FILL; cursorPaint.alpha = 230
-                canvas.drawRect(cLeft, cTop, cLeft + cWidth, cTop + ch, cursorPaint); cursorPaint.alpha = 255
-                val isSpacer = cellWide == GhosttyNative.CELL_WIDE_SPACER_TAIL || cellWide == GhosttyNative.CELL_WIDE_SPACER_HEAD
-                val cpOrPool = snap.cellCodepointOrPool(cy, cx)
-                if (!isSpacer && (cellFlags and GhosttyNative.SNAP_FLAG_INVISIBLE) == 0 && cpOrPool != 0 && cpOrPool != 0x20) {
-                    val isBold = (cellFlags and GhosttyNative.SNAP_FLAG_BOLD) != 0
-                    val isItalic = (cellFlags and GhosttyNative.SNAP_FLAG_ITALIC) != 0
-                    if (cellWide == GhosttyNative.CELL_WIDE_NARROW && cpOrPool in 0x20..0x7E) {
-                        applyTextTypeface(isBold, isItalic)
-                        textPaint.color = defBg
-                        singleCharBuf[0] = cpOrPool.toChar()
-                        canvas.drawText(singleCharBuf, 0, 1, cLeft, cTop + baselineOffset, textPaint)
-                    } else {
-                        drawNonAsciiCell(canvas, snap, cpOrPool, cellWide, cLeft, cTop, cTop + baselineOffset, cWidth, ch, defBg, isBold, isItalic)
+        if (visual.alpha > 0.01f) {
+            val cursorSelected = isCellSelected(snap, cy, cx)
+            val resolvedColor = if (cursorSelected) selectionFg else visual.colorArgb
+            cursorPaint.color = resolvedColor
+            cursorPaint.alpha = (visual.alpha * 255f).roundToInt().coerceIn(0, 255)
+            if (!cursorSelected && visual.glowRadiusDp > 0f) {
+                cursorPaint.setShadowLayer(visual.glowRadiusDp * dp, 0f, 0f, resolvedColor)
+            }
+            when (snap.cursorStyle) {
+                GhosttyNative.CURSOR_BAR -> {
+                    cursorPaint.style = Paint.Style.FILL
+                    canvas.drawRect(cLeft, cTop, cLeft + max(2f * dp, cw * 0.14f), cTop + ch, cursorPaint)
+                }
+                GhosttyNative.CURSOR_UNDERLINE -> {
+                    cursorPaint.style = Paint.Style.FILL
+                    val ulH = max(2f * dp, ch * 0.10f)
+                    canvas.drawRect(cLeft, cTop + ch - ulH, cLeft + cWidth, cTop + ch, cursorPaint)
+                }
+                GhosttyNative.CURSOR_BLOCK_HOLLOW -> {
+                    cursorPaint.style = Paint.Style.STROKE
+                    cursorPaint.strokeWidth = 2f
+                    canvas.drawRect(cLeft + 1f, cTop + 1f, cLeft + cWidth - 1f, cTop + ch - 1f, cursorPaint)
+                }
+                else -> if (cursorSelected) {
+                    cursorPaint.style = Paint.Style.STROKE
+                    cursorPaint.strokeWidth = max(2f, 1.4f * dp)
+                    canvas.drawRect(cLeft + 1f, cTop + 1f, cLeft + cWidth - 1f, cTop + ch - 1f, cursorPaint)
+                } else {
+                    cursorPaint.style = Paint.Style.FILL
+                    canvas.drawRect(cLeft, cTop, cLeft + cWidth, cTop + ch, cursorPaint)
+                    if (visual.alpha >= 0.45f) {
+                        val isSpacer = cellWide == GhosttyNative.CELL_WIDE_SPACER_TAIL || cellWide == GhosttyNative.CELL_WIDE_SPACER_HEAD
+                        val cpOrPool = snap.cellCodepointOrPool(cy, cx)
+                        if (!isSpacer && (cellFlags and GhosttyNative.SNAP_FLAG_INVISIBLE) == 0 && cpOrPool != 0 && cpOrPool != 0x20) {
+                            val isBold = (cellFlags and GhosttyNative.SNAP_FLAG_BOLD) != 0
+                            val isItalic = (cellFlags and GhosttyNative.SNAP_FLAG_ITALIC) != 0
+                            if (cellWide == GhosttyNative.CELL_WIDE_NARROW && cpOrPool in 0x20..0x7E) {
+                                applyTextTypeface(isBold, isItalic)
+                                textPaint.color = defBg
+                                singleCharBuf[0] = cpOrPool.toChar()
+                                canvas.drawText(singleCharBuf, 0, 1, cLeft, cTop + baselineOffset, textPaint)
+                            } else {
+                                drawNonAsciiCell(canvas, snap, cpOrPool, cellWide, cLeft, cTop, cTop + baselineOffset, cWidth, ch, defBg, isBold, isItalic)
+                            }
+                        }
                     }
                 }
             }
+            cursorPaint.clearShadowLayer()
+            cursorPaint.alpha = 255
         }
         if (composingText.isNotEmpty()) {
             val textW = composingTextPaint.measureText(composingText)
-            composingTextPaint.color = snap.defaultFgArgb
+            composingTextPaint.color = themeAppearance.tokens.text
             composingUnderlinePaint.strokeWidth = max(2f, ch * 0.07f)
             // Float composing pill above the cursor row so long IME composing text never paints over the prompt.
             val padX = 8f * dp
@@ -728,7 +860,7 @@ class TerminalCanvasRenderer(
         }
         handlePath.close()
         if (active) canvas.drawCircle(cx, cy, 13.5f * dp, handleHaloPaint)
-        handleDropPaint.shader = LinearGradient(0f, gradTop, 0f, gradBot, 0xFF79C1FF.toInt(), 0xFF3C8DF2.toInt(), Shader.TileMode.CLAMP)
+        handleDropPaint.shader = LinearGradient(0f, gradTop, 0f, gradBot, handleDropTopColor, handleDropBotColor, Shader.TileMode.CLAMP)
         canvas.drawPath(handlePath, handleDropPaint)
     }
 

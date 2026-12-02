@@ -5,6 +5,9 @@ import android.util.Log
 import com.marks.terminal.BuildConfig
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 
 /**
@@ -15,7 +18,44 @@ object RootfsInstaller {
     private const val TAG = "RootfsInstaller"
     private const val ASSET_TAR_GZ = "ubuntu-26.04-lts-full-arm64.tar.gz"
     private const val ASSET_TAR = "ubuntu-26.04-lts-full-arm64.tar"
+    internal const val EXPECTED_ROOTFS_TAR_GZ_SHA256 =
+        "2d78e47e4ecfb35ed62afee7c13ebc4e69c7a0fa19b96710c08ad1e7720de89e"
+    internal const val EXPECTED_ROOTFS_TAR_SHA256 =
+        "b55feeaa1fe0c52cabcf651e09904d6e6f936e61f82f82c45903369a897b0e52"
     private val installLock = Any()
+
+    internal data class ResolvedRootfsAsset(
+        val assetName: String,
+        val isGzipped: Boolean,
+        val expectedSha256: String,
+    )
+
+    internal fun resolveRootfsAsset(assetList: Set<String>): ResolvedRootfsAsset? = when {
+        ASSET_TAR_GZ in assetList -> ResolvedRootfsAsset(ASSET_TAR_GZ, true, EXPECTED_ROOTFS_TAR_GZ_SHA256)
+        ASSET_TAR in assetList -> ResolvedRootfsAsset(ASSET_TAR, false, EXPECTED_ROOTFS_TAR_SHA256)
+        else -> null
+    }
+
+    internal fun computeSha256Hex(inp: InputStream): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(65536)
+        while (true) {
+            val n = inp.read(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun verifySha256(inp: InputStream, expectedHex: String = EXPECTED_ROOTFS_TAR_GZ_SHA256): Boolean =
+        computeSha256Hex(inp).equals(expectedHex, ignoreCase = true)
+
+    internal fun sanitizeHostTimezone(raw: String?): String {
+        val candidate = raw?.trim().orEmpty()
+        if (candidate.isEmpty() || candidate.length > 64) return ""
+        if (candidate.startsWith("/") || candidate.contains("..")) return ""
+        return if (Regex("^[A-Za-z0-9_/+.-]+$").matches(candidate)) candidate else ""
+    }
 
     fun findSuBinary(): String {
         val candidates = listOf(
@@ -114,6 +154,17 @@ object RootfsInstaller {
         )
     }
 
+    internal fun expectedRootfsVersion(): String = "${BuildConfig.VERSION_CODE}-r6"
+    internal fun expectedBootstrapVersion(): String = "${BuildConfig.VERSION_CODE}-r6-b7"
+
+    fun needsInstallOrBootstrap(filesDir: File): Boolean {
+        val marker = File(filesDir, ".marks-installed-version")
+        val bootstrapMarker = File(filesDir, ".marks-bootstrap-version")
+        val installedVersion = if (marker.exists()) runCatching { marker.readText().trim() }.getOrNull() else null
+        val installedBootstrap = if (bootstrapMarker.exists()) runCatching { bootstrapMarker.readText().trim() }.getOrNull() else null
+        return installedVersion != expectedRootfsVersion() || installedBootstrap != expectedBootstrapVersion()
+    }
+
     fun ensureInstalled(
         context: Context,
         onProgress: (String) -> Unit,
@@ -121,16 +172,11 @@ object RootfsInstaller {
         val filesDir = context.filesDir
         val rootfs = File(filesDir, "rootfs")
         val persistDir = File(filesDir, "persist")
-        if (File(filesDir, "persist.prev").exists() &&
-            (!persistDir.exists() || File(filesDir, ContainerBackupManager.RESTORE_JOURNAL_NAME).exists())
-        ) {
-            ContainerBackupManager(context).recoverInterruptedRestore()
-        }
         val marker = File(filesDir, ".marks-installed-version")
         val bootstrapMarker = File(filesDir, ".marks-bootstrap-version")
         val suBin = findSuBinary()
-        val rootfsVersion = "${BuildConfig.VERSION_CODE}-r6"
-        val bootstrapVersion = "${BuildConfig.VERSION_CODE}-r6-b3"
+        val rootfsVersion = expectedRootfsVersion()
+        val bootstrapVersion = expectedBootstrapVersion()
         val installedVersion = if (marker.exists()) runCatching { marker.readText().trim() }.getOrNull() else null
         val installedBootstrap = if (bootstrapMarker.exists()) runCatching { bootstrapMarker.readText().trim() }.getOrNull() else null
 
@@ -149,14 +195,18 @@ object RootfsInstaller {
                 throw IOException("未获得 Magisk Root 授权，请在 Magisk 中允许 MarkS 后点重试")
             }
 
-            onProgress("正在准备 Ubuntu 26.04 LTS 根文件系统...")
+            onProgress("正在校验 Ubuntu 26.04 LTS 镜像完整性...")
             val assetList = context.assets.list("")?.toSet() ?: emptySet()
-            val (assetName, isGzip) = when {
-                ASSET_TAR_GZ in assetList -> ASSET_TAR_GZ to true
-                ASSET_TAR in assetList -> ASSET_TAR to false
-                else -> throw IOException("Missing Ubuntu rootfs asset in APK")
+            val resolved = resolveRootfsAsset(assetList)
+                ?: throw IOException("Missing verified Ubuntu rootfs asset ($ASSET_TAR_GZ or $ASSET_TAR) in APK")
+            val actualAssetSha = context.assets.open(resolved.assetName).use { computeSha256Hex(it) }
+            if (!actualAssetSha.equals(resolved.expectedSha256, ignoreCase = true)) {
+                throw SecurityException(
+                    "Ubuntu rootfs asset SHA-256 mismatch: expected=${resolved.expectedSha256} actual=$actualAssetSha",
+                )
             }
 
+            onProgress("正在准备 Ubuntu 26.04 LTS 根文件系统...")
             gracefulStopDaemon(context, suBin, killSessions = true)
             val rootfsPath = rootfs.absolutePath
             val runPath = File(filesDir, "run").absolutePath
@@ -193,8 +243,9 @@ object RootfsInstaller {
             }.apply { start() }
 
             var totalBytes = 0L
-            val rawStream = context.assets.open(assetName)
-            val tarStream = if (isGzip) GZIPInputStream(rawStream, 65536) else rawStream
+            val extractDigest = MessageDigest.getInstance("SHA-256")
+            val rawStream = DigestInputStream(context.assets.open(resolved.assetName), extractDigest)
+            val tarStream: InputStream = if (resolved.isGzipped) GZIPInputStream(rawStream, 65536) else rawStream
             tarStream.use { inp ->
                 proc.outputStream.use { out ->
                     val buf = ByteArray(65536)
@@ -219,6 +270,10 @@ object RootfsInstaller {
             if (rc != 0) {
                 throw IOException("tar extraction failed (rc=$rc): $errOutput")
             }
+            val streamedSha = extractDigest.digest().joinToString("") { "%02x".format(it) }
+            if (!streamedSha.equals(resolved.expectedSha256, ignoreCase = true)) {
+                throw SecurityException("Ubuntu rootfs asset stream SHA-256 mismatch during extraction")
+            }
         }
 
         if (needExtract || installedBootstrap != bootstrapVersion) {
@@ -228,18 +283,13 @@ object RootfsInstaller {
             }
             ensurePersistSeeded(suBin, filesDir, rootfs)
             runBootstrap(context, suBin, rootfs, persistDir, bootstrapVersion)
-            grantAllFilesAccess(suBin)
+            if (BuildConfig.DEBUG) {
+                grantAllFilesAccess(suBin)
+            }
             bootstrapMarker.writeText(bootstrapVersion)
             marker.writeText(rootfsVersion)
             TerminalForegroundService.rebindBridgeAndDns(context)
         }
-    }
-
-    fun resetContainer(
-        context: Context,
-        onProgress: (String) -> Unit,
-    ) {
-        resetContainer(context, clearPersist = false, onProgress = onProgress)
     }
 
     fun resetContainer(
@@ -298,7 +348,7 @@ object RootfsInstaller {
             auditFile = auditLogFile(filesDir),
         )
         if (rc != 0) {
-            Log.e(TAG, "ensurePersistSeeded failed rc=$rc: $out")
+            MarksLog.e(TAG, "ensurePersistSeeded failed rc=$rc: $out")
             throw IOException("ensurePersistSeeded failed (rc=$rc): $out")
         }
     }
@@ -309,7 +359,7 @@ object RootfsInstaller {
             "appops set ${BuildConfig.APPLICATION_ID} MANAGE_EXTERNAL_STORAGE allow 2>&1 || true",
         )
         if (rc != 0) {
-            Log.w(TAG, "appops MANAGE_EXTERNAL_STORAGE warning rc=$rc: $out")
+            MarksLog.w(TAG, "appops MANAGE_EXTERNAL_STORAGE warning rc=$rc: $out")
         }
     }
 
@@ -333,28 +383,35 @@ object RootfsInstaller {
 
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val rootfsPath = rootfs.absolutePath
+        val hostTz = sanitizeHostTimezone(java.util.TimeZone.getDefault().id)
         val cmd = buildString {
             append("mkdir -p '$rootfsPath/usr/share/terminfo' && ")
             append("cp -f '${terminfoFile.absolutePath}' '$rootfsPath/usr/share/terminfo/xterm-ghostty.terminfo' && ")
-            append("sh '${bootstrapFile.absolutePath}' '$rootfsPath' '$nativeDir' '${persistDir.absolutePath}' && ")
+            append("sh '${bootstrapFile.absolutePath}' '$rootfsPath' '$nativeDir' '${persistDir.absolutePath}' '$hostTz' && ")
             append("printf '%s\\n' '$versionTag' > '$rootfsPath/.marks-provisioned'")
         }
         val (rc, output) = runSuCommand(
             suBin,
             cmd,
-            allowedOwnRoots = ownAllowedRoots(filesDir),
+            allowedOwnRoots = ownAllowedRoots(filesDir, listOf(nativeDir)),
             auditFile = auditLogFile(filesDir),
         )
         if (rc != 0) {
-            Log.e(TAG, "bootstrap-marks.sh failed rc=$rc: $output")
+            MarksLog.e(TAG, "bootstrap-marks.sh failed rc=$rc: $output")
             throw IOException("bootstrap-marks.sh failed (rc=$rc): $output")
         }
     }
 
-    private fun ownAllowedRoots(filesDir: File): List<String> = listOf(
-        filesDir.absolutePath,
-        runCatching { filesDir.canonicalPath }.getOrDefault(filesDir.absolutePath),
-    ).distinct()
+    private fun ownAllowedRoots(filesDir: File, extraRoots: List<String> = emptyList()): List<String> = buildList {
+        add(filesDir.absolutePath)
+        add(runCatching { filesDir.canonicalPath }.getOrDefault(filesDir.absolutePath))
+        for (raw in extraRoots) {
+            if (raw.isBlank()) continue
+            val f = File(raw)
+            add(f.absolutePath)
+            add(runCatching { f.canonicalPath }.getOrDefault(f.absolutePath))
+        }
+    }.distinct()
 
     private fun auditLogFile(filesDir: File): File = File(filesDir, "logs/security-audit.log")
 

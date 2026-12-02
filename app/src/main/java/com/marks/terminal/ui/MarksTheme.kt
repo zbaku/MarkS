@@ -7,42 +7,163 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.marks.terminal.vt.TerminalTheme
+import com.marks.terminal.vt.ThemeAppearance
 
 /**
- * Locked MarkS UI design tokens and system animation scale reader.
+ * Full-app dynamic palette derived from [ThemeAppearance], synced across all Compose surfaces,
+ * system bars, dialogs, and canvas chrome.
+ */
+data class MarksPalette(
+    val terminal: Color,
+    val chrome: Color,
+    val key: Color,
+    val keyPress: Color,
+    val tabActive: Color,
+    val divider: Color,
+    val accent: Color,
+    val text: Color,
+    val textDim: Color,
+    val icon: Color,
+    val keyLabel: Color,
+    val selection: Color,
+    val cornerRadius: Dp,
+    val shape: RoundedCornerShape,
+    val dialogShape: RoundedCornerShape,
+    val isLight: Boolean,
+    val tabActiveBg: Color,
+    val tabActiveBorder: Color,
+    val tabInactiveBg: Color,
+    val tabInactiveBorder: Color,
+    val closeButtonPress: Color,
+    val chargingFill: Color,
+    val surface: Color,
+    val surfaceOverlay: Color,
+    val surfaceElevated: Color,
+    val borderSubtle: Color,
+    val borderStrong: Color,
+    val accentSubtle: Color,
+    val accentBorder: Color,
+    val onAccent: Color,
+    val success: Color,
+    val danger: Color,
+    val dangerSubtle: Color,
+    val dangerBorder: Color,
+) {
+    companion object {
+        fun from(appearance: ThemeAppearance): MarksPalette {
+            val t = appearance.tokens
+            val terminal = Color(t.terminal)
+            val chrome = Color(t.chrome)
+            val key = Color(t.key)
+            val keyPress = Color(t.keyPress)
+            val tabActive = Color(t.tabActive)
+            val divider = Color(t.divider)
+            val accent = Color(t.accent)
+            val text = Color(t.text)
+            val textDim = Color(t.textDim)
+            val icon = Color(t.icon)
+            val selection = Color(t.selection)
+            val cornerRadius = t.cornerRadiusDp.dp
+            val isLight = t.isLight
+            val surface = if (isLight) Color.White else key
+            val borderStrong = Color(
+                TerminalTheme.mixArgb(t.divider, t.text, if (isLight) 0.18f else 0.14f),
+            )
+            val danger = Color(appearance.theme.palette[1])
+            return MarksPalette(
+                terminal = terminal,
+                chrome = chrome,
+                key = key,
+                keyPress = keyPress,
+                tabActive = tabActive,
+                divider = divider,
+                accent = accent,
+                text = text,
+                textDim = textDim,
+                icon = icon,
+                keyLabel = text,
+                selection = selection,
+                cornerRadius = cornerRadius,
+                shape = RoundedCornerShape(cornerRadius),
+                dialogShape = RoundedCornerShape((t.cornerRadiusDp + 4).dp),
+                isLight = isLight,
+                tabActiveBg = tabActive,
+                tabActiveBorder = divider,
+                tabInactiveBg = if (isLight) Color.Black.copy(alpha = 0.04f) else Color.White.copy(alpha = 0.03f),
+                tabInactiveBorder = divider.copy(alpha = 0.55f),
+                closeButtonPress = (if (isLight) Color.Black else Color.White).copy(alpha = 0.12f),
+                chargingFill = accent.copy(alpha = if (isLight) 0.12f else 0.08f),
+                surface = surface,
+                surfaceOverlay = tabActive,
+                surfaceElevated = keyPress,
+                borderSubtle = divider,
+                borderStrong = borderStrong,
+                accentSubtle = accent.copy(alpha = if (isLight) 0.12f else 0.16f),
+                accentBorder = accent.copy(alpha = if (isLight) 0.45f else 0.52f),
+                onAccent = if (TerminalTheme.isLight(t.accent)) Color(0xFF111318) else Color.White,
+                success = Color(appearance.theme.palette[2]),
+                danger = danger,
+                dangerSubtle = danger.copy(alpha = 0.14f),
+                dangerBorder = danger.copy(alpha = 0.42f),
+            )
+        }
+    }
+}
+
+val LocalMarksPalette = staticCompositionLocalOf {
+    MarksPalette.from(ThemeAppearance())
+}
+
+/**
+ * MarkS UI design tokens, geometry/animation specs, and dynamic Compose theme accessor.
  */
 object MarksTheme {
-    // Core color tokens
-    val terminal = Color(0xFF000000)
-    val chrome = Color(0xFF000000)
-    val key = Color(0xFF0B0B0B)
-    val keyPress = Color(0xFF1A1A1A)
-    val tabActive = Color(0xFF141414)
-    val divider = Color.White.copy(alpha = 0.06f)
-    val accent = Color(0xFF5B9DFF)
-    val text = Color(0xFFE6E8EC)
-    val textDim = Color(0xFF7D8590)
-    val icon = Color(0xFFA6ADB8)
-    val keyLabel = Color(0xFFC9CED6)
+    private val defaultPalette = MarksPalette.from(ThemeAppearance())
+
+    val colors: MarksPalette
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalMarksPalette.current
+
+    // Default Midnight color tokens (used by non-composable utilities and unit tests)
+    val terminal = defaultPalette.terminal
+    val chrome = defaultPalette.chrome
+    val key = defaultPalette.key
+    val keyPress = defaultPalette.keyPress
+    val tabActive = defaultPalette.tabActive
+    val divider = defaultPalette.divider
+    val accent = defaultPalette.accent
+    val text = defaultPalette.text
+    val textDim = defaultPalette.textDim
+    val icon = defaultPalette.icon
+    val keyLabel = defaultPalette.keyLabel
 
     // Alpha derivatives & tab surface/border tokens
-    val tabInactiveBg = Color.White.copy(alpha = 0.03f)
-    val tabInactiveBorder = Color.White.copy(alpha = 0.03f)
-    val tabActiveBg = Color(0xFF0E0E0E)
-    val tabActiveBorder = Color.White.copy(alpha = 0.06f)
+    val tabInactiveBg = defaultPalette.tabInactiveBg
+    val tabInactiveBorder = defaultPalette.tabInactiveBorder
+    val tabActiveBg = defaultPalette.tabActiveBg
+    val tabActiveBorder = defaultPalette.tabActiveBorder
     val tabBorderThickness = 0.5.dp
-    val closeButtonPress = Color.White.copy(alpha = 0.12f)
-    val chargingFill = Color.White.copy(alpha = 0.04f)
+    val closeButtonPress = defaultPalette.closeButtonPress
+    val chargingFill = defaultPalette.chargingFill
 
     // Shared geometry
     val cornerRadius = 8.dp
@@ -77,6 +198,23 @@ object MarksTheme {
     val tabCloseIconSize = 11.dp
     const val tabCloseIconStrokeDp = 1.8f
 
+    // Extended surface, border, status, and dialog tokens
+    val surface = defaultPalette.surface
+    val surfaceOverlay = defaultPalette.surfaceOverlay
+    val surfaceElevated = defaultPalette.surfaceElevated
+    val borderSubtle = defaultPalette.borderSubtle
+    val borderStrong = defaultPalette.borderStrong
+    val accentSubtle = defaultPalette.accentSubtle
+    val accentBorder = defaultPalette.accentBorder
+    val success = defaultPalette.success
+    val danger = defaultPalette.danger
+    val dangerSubtle = defaultPalette.dangerSubtle
+    val dangerBorder = defaultPalette.dangerBorder
+    val dialogCornerRadius = 12.dp
+    val dialogShape = RoundedCornerShape(dialogCornerRadius)
+    const val iconStrokeDp = 1.7f
+    val settingsHeaderHeight = 44.dp
+
     val tabWidthEasing = CubicBezierEasing(0.3f, 0.9f, 0.3f, 1f)
     const val tabWidthAnimDurationMs = 300
     const val tabColorAnimDurationMs = 200
@@ -88,6 +226,60 @@ object MarksTheme {
     const val tabAddRotateDurationMs = 250
     const val tabCloseAnimDurationMs = 220
     const val chargingCycleDurationMs = 4000
+}
+
+/**
+ * Full-app Material3 theme wrapper synced to [ThemeAppearance] (supports dark and Paper light themes).
+ */
+@Composable
+fun MarksMaterialTheme(
+    appearance: ThemeAppearance = ThemeAppearance(),
+    content: @Composable () -> Unit,
+) {
+    val palette = remember(appearance) { MarksPalette.from(appearance) }
+    val colorScheme = remember(palette) {
+        if (palette.isLight) {
+            lightColorScheme(
+                primary = palette.accent,
+                onPrimary = palette.onAccent,
+                background = palette.terminal,
+                onBackground = palette.text,
+                surface = palette.surfaceOverlay,
+                onSurface = palette.text,
+                surfaceVariant = palette.surfaceElevated,
+                onSurfaceVariant = palette.textDim,
+                surfaceContainer = palette.surfaceOverlay,
+                surfaceContainerHigh = palette.surfaceElevated,
+                outline = palette.borderStrong,
+                outlineVariant = palette.borderSubtle,
+                error = palette.danger,
+                onError = Color.White,
+            )
+        } else {
+            darkColorScheme(
+                primary = palette.accent,
+                onPrimary = palette.onAccent,
+                background = palette.terminal,
+                onBackground = palette.text,
+                surface = palette.surfaceOverlay,
+                onSurface = palette.text,
+                surfaceVariant = palette.surfaceElevated,
+                onSurfaceVariant = palette.textDim,
+                surfaceContainer = palette.surfaceOverlay,
+                surfaceContainerHigh = palette.surfaceElevated,
+                outline = palette.borderStrong,
+                outlineVariant = palette.borderSubtle,
+                error = palette.danger,
+                onError = palette.terminal,
+            )
+        }
+    }
+    CompositionLocalProvider(LocalMarksPalette provides palette) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            content = content,
+        )
+    }
 }
 
 /**

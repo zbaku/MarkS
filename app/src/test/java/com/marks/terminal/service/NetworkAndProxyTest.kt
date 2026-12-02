@@ -112,4 +112,124 @@ class NetworkAndProxyTest {
         val unsetRes = mgr.handleCli(listOf("--unset", "--scope", "all"), "s1")
         assertTrue(unsetRes.contains("disabled"))
     }
+
+    @Test
+    fun persistentProxyAndResolvSyncSurfaceErrorsWithoutMutatingStore() {
+        val blocker = tempFolder.newFile("blocking_parent")
+        val badEnvFile = File(blocker, "proxy.env")
+        val fakeStore = object : ProxyConfigStore {
+            private var cfg = ProxyConfig()
+            override fun loadPersistent(): ProxyConfig = cfg
+            override fun savePersistent(config: ProxyConfig) { cfg = config }
+        }
+        val mgr = ProxyEnvironmentManager(fakeStore, badEnvFile)
+        val err = runCatching {
+            mgr.setProxy(ProxyScope.PERSISTENT, ProxyConfig(httpProxy = "http://127.0.0.1:8080"))
+        }.exceptionOrNull()
+        assertTrue("Expected IllegalStateException, got $err", err is IllegalStateException)
+        assertFalse(mgr.lastEnvSyncOk)
+        assertTrue(mgr.lastEnvSyncError != null)
+        assertTrue(fakeStore.loadPersistent().isEmpty)
+
+        assertFalse(NetworkDnsSync.writeAtomicResolvConf(File(blocker, "resolv.conf"), listOf("1.1.1.1")))
+    }
+
+    @Test
+    fun temporaryAndSessionProxySyncEffectiveEnvFileAndFallbackOnClear() {
+        val proxyDir = tempFolder.newFolder("proxy_sync_all_scopes")
+        val envFile = File(proxyDir, "proxy.env")
+        val fakeStore = object : ProxyConfigStore {
+            private var cfg = ProxyConfig(httpProxy = "http://127.0.0.1:8001")
+            override fun loadPersistent(): ProxyConfig = cfg
+            override fun savePersistent(config: ProxyConfig) { cfg = config }
+        }
+        val mgr = ProxyEnvironmentManager(fakeStore, envFile)
+
+        mgr.setProxy(ProxyScope.SESSION, ProxyConfig(httpsProxy = "http://127.0.0.1:8002"), "s1")
+        assertTrue(envFile.isFile)
+        assertTrue(envFile.readText().contains("HTTPS_PROXY='http://127.0.0.1:8002'"))
+
+        mgr.setProxy(ProxyScope.TEMPORARY, ProxyConfig(allProxy = "socks5://127.0.0.1:1080"), "s1")
+        assertTrue(envFile.readText().contains("ALL_PROXY='socks5://127.0.0.1:1080'"))
+
+        mgr.clearScope(ProxyScope.TEMPORARY, "s1")
+        assertTrue(envFile.readText().contains("HTTPS_PROXY='http://127.0.0.1:8002'"))
+        assertFalse(envFile.readText().contains("1080"))
+
+        mgr.clearScope(ProxyScope.SESSION, "s1")
+        assertTrue(envFile.readText().contains("HTTP_PROXY='http://127.0.0.1:8001'"))
+        assertFalse(envFile.readText().contains("8002"))
+    }
+
+    @Test
+    fun concurrentProxyUpdatesNeverCorruptEnvFileOrDivergeFromStore() {
+        val proxyDir = tempFolder.newFolder("proxy_concurrent")
+        val envFile = File(proxyDir, "proxy.env")
+        val fakeStore = object : ProxyConfigStore {
+            @Volatile
+            private var cfg = ProxyConfig()
+            override fun loadPersistent(): ProxyConfig = cfg
+            override fun savePersistent(config: ProxyConfig) { cfg = config }
+        }
+        val mgr = ProxyEnvironmentManager(fakeStore, envFile)
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val startGate = java.util.concurrent.CountDownLatch(1)
+        val doneGate = java.util.concurrent.CountDownLatch(8)
+
+        for (idx in 0 until 8) {
+            Thread {
+                try {
+                    startGate.await()
+                    for (iter in 0 until 20) {
+                        val port = 9000 + idx * 100 + iter
+                        mgr.setProxy(ProxyScope.PERSISTENT, ProxyConfig(httpProxy = "http://127.0.0.1:$port"))
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                } finally {
+                    doneGate.countDown()
+                }
+            }.start()
+        }
+        startGate.countDown()
+        assertTrue(doneGate.await(15, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue("Unexpected concurrency errors: $errors", errors.isEmpty())
+
+        val finalCfg = mgr.effectiveConfig().second
+        val envText = envFile.readText()
+        assertTrue("Expected ${finalCfg.httpProxy} in:\n$envText", envText.contains("HTTP_PROXY='${finalCfg.httpProxy}'"))
+        val leftovers = proxyDir.listFiles()?.filter { it.name.contains(".tmp") }.orEmpty()
+        assertTrue("Expected no leftover .tmp files, found $leftovers", leftovers.isEmpty())
+    }
+
+    @Test
+    fun vpnWithoutDnsNeverLeaksActiveOrFallbackDns() {
+        val (vpnSelected, vpnAllowFallback) = NetworkDnsSync.selectDnsServers(
+            vpnDns = emptyList(),
+            activeDns = listOf("192.168.1.1"),
+            vpnActive = true,
+            hasActiveNetwork = true,
+        )
+        assertTrue("VPN active without DNS must not select physical network DNS", vpnSelected.isEmpty())
+        assertFalse("VPN active without DNS must forbid public fallback", vpnAllowFallback)
+
+        val formatted = NetworkDnsSync.formatResolvConf(
+            dnsAddresses = vpnSelected,
+            allowFallback = vpnAllowFallback,
+            vpnActive = true,
+        )
+        assertFalse(formatted.contains("192.168.1.1"))
+        assertFalse(formatted.contains("8.8.8.8"))
+        assertFalse(formatted.contains("223.5.5.5"))
+        assertFalse(formatted.lines().any { it.startsWith("nameserver ") })
+
+        val (offlineSelected, offlineFallback) = NetworkDnsSync.selectDnsServers(
+            vpnDns = emptyList(),
+            activeDns = emptyList(),
+            vpnActive = false,
+            hasActiveNetwork = false,
+        )
+        assertTrue(offlineSelected.isEmpty())
+        assertFalse(offlineFallback)
+    }
 }

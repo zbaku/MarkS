@@ -1,26 +1,56 @@
 package com.marks.terminal.ui
 
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.marks.terminal.vt.TerminalTheme
+import com.marks.terminal.vt.ThemeAppearance
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MarksThemeTest {
     @Test
-    fun colorTokens_matchExactLockedHexPalette() {
+    fun colorTokens_matchMidnightHtmlSpecAndDynamicPalettes() {
         assertEquals(Color(0xFF000000), MarksTheme.terminal)
         assertEquals(Color(0xFF000000), MarksTheme.chrome)
-        assertEquals(Color(0xFF0B0B0B), MarksTheme.key)
-        assertEquals(Color(0xFF1A1A1A), MarksTheme.keyPress)
-        assertEquals(Color(0xFF141414), MarksTheme.tabActive)
-        assertEquals(Color.White.copy(alpha = 0.06f), MarksTheme.divider)
+        assertEquals(Color(0xFF0E0F11), MarksTheme.key)
+        assertEquals(
+            Color(TerminalTheme.mixArgb(0xFF0E0F11.toInt(), 0xFFE6E8EC.toInt(), 0.14f)),
+            MarksTheme.keyPress,
+        )
+        assertEquals(Color(0xFF101113), MarksTheme.tabActive)
+        assertEquals(Color(0xFF1C1D20), MarksTheme.divider)
         assertEquals(Color(0xFF5B9DFF), MarksTheme.accent)
         assertEquals(Color(0xFFE6E8EC), MarksTheme.text)
-        assertEquals(Color(0xFF7D8590), MarksTheme.textDim)
-        assertEquals(Color(0xFFA6ADB8), MarksTheme.icon)
-        assertEquals(Color(0xFFC9CED6), MarksTheme.keyLabel)
+        assertEquals(
+            Color(TerminalTheme.mixArgb(0xFFE6E8EC.toInt(), 0xFF000000.toInt(), 0.40f)),
+            MarksTheme.textDim,
+        )
+        assertEquals(
+            Color(TerminalTheme.mixArgb(0xFFE6E8EC.toInt(), 0xFF000000.toInt(), 0.10f)),
+            MarksTheme.icon,
+        )
+        assertEquals(Color(0xFFE6E8EC), MarksTheme.keyLabel)
+
+        val tokyoPalette = MarksPalette.from(ThemeAppearance(TerminalTheme.TOKYO_NIGHT))
+        assertFalse(tokyoPalette.isLight)
+        assertEquals(10.dp, tokyoPalette.cornerRadius)
+        assertEquals(RoundedCornerShape(10.dp), tokyoPalette.shape)
+        assertEquals(Color(0xFF1A1B26), tokyoPalette.terminal)
+        assertEquals(Color(0xFF292E42), tokyoPalette.tabActive)
+        assertEquals(Color(0xFF7AA2F7), tokyoPalette.accent)
+
+        val paperPalette = MarksPalette.from(ThemeAppearance(TerminalTheme.PAPER, pureBlackOled = true))
+        assertTrue(paperPalette.isLight)
+        assertEquals(8.dp, paperPalette.cornerRadius)
+        assertEquals(Color(0xFFFBFBFC), paperPalette.terminal)
+        assertEquals(Color.White, paperPalette.surface)
+        assertEquals(Color(0xFF0969DA), paperPalette.accent)
+        assertEquals(Color.White, paperPalette.onAccent)
     }
 
     @Test
@@ -38,7 +68,7 @@ class MarksThemeTest {
     }
 
     @Test
-    fun sessionTabTokens_matchFlatUltraFaintSpec() {
+    fun sessionTabTokens_matchLockedLayoutSpec() {
         assertEquals(34.dp, MarksTheme.tabBarHeight)
         assertEquals(26.dp, MarksTheme.tabHeight)
         assertEquals(136.dp, MarksTheme.tabInactiveWidth)
@@ -46,15 +76,13 @@ class MarksThemeTest {
         assertEquals(14.dp, MarksTheme.tabStartPadding)
         assertEquals(13.sp, MarksTheme.tabTextSize)
         assertEquals(16.dp, MarksTheme.tabActionIconSize)
-        assertEquals(Color(0xFF0E0E0E), MarksTheme.tabActiveBg)
-        assertEquals(Color.White.copy(alpha = 0.03f), MarksTheme.tabInactiveBg)
-        assertEquals(Color.White.copy(alpha = 0.03f), MarksTheme.tabInactiveBorder)
-        assertEquals(Color.White.copy(alpha = 0.06f), MarksTheme.tabActiveBorder)
+        assertEquals(Color(0xFF101113), MarksTheme.tabActiveBg)
+        assertEquals(Color(0xFF1C1D20), MarksTheme.tabActiveBorder)
         assertEquals(0.5.dp, MarksTheme.tabBorderThickness)
     }
 
     @Test
-    fun step3AnimationAndCloseTokens_matchLockedSpec() {
+    fun animationAndCloseTokens_matchLockedSpec() {
         assertEquals(CubicBezierEasing(0.3f, 0.9f, 0.3f, 1f), MarksTheme.tabWidthEasing)
         assertEquals(300, MarksTheme.tabWidthAnimDurationMs)
         assertEquals(200, MarksTheme.tabColorAnimDurationMs)
@@ -72,8 +100,15 @@ class MarksThemeTest {
     }
 
     @Test
-    fun step4ChargingTokens_matchLockedSpec() {
-        assertEquals(Color.White.copy(alpha = 0.04f), MarksTheme.chargingFill)
+    fun chargingAndSurfaceTokens_matchMidnightSpec() {
+        assertEquals(Color(0xFF5B9DFF).copy(alpha = 0.08f), MarksTheme.chargingFill)
         assertEquals(4000, MarksTheme.chargingCycleDurationMs)
+        assertEquals(Color(0xFF0E0F11), MarksTheme.surface)
+        assertEquals(Color(0xFF101113), MarksTheme.surfaceOverlay)
+        assertEquals(Color(0xFF6FD08C), MarksTheme.success)
+        assertEquals(Color(0xFFF26D6D), MarksTheme.danger)
+        assertEquals(12.dp, MarksTheme.dialogCornerRadius)
+        assertEquals(1.7f, MarksTheme.iconStrokeDp, 0.0001f)
+        assertEquals(44.dp, MarksTheme.settingsHeaderHeight)
     }
 }

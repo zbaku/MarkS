@@ -1,0 +1,109 @@
+[PASS] 1.1 Bootstrap version == 3-r6-b6
+    actual='3-r6-b6'
+[PASS] 1.2 /usr/local/bin/marks-backup removed
+    BACKUP_BIN_REMOVED
+[PASS] 1.3 marks-bridge backup list rejected
+    ERR_UNSUPPORTED: Unknown operation: backup
+    BACKUP_OP_RC=1
+[PASS] 1.4 security-audit.log records [BRIDGE_REJECTED] backup
+    2026-12-02 09:16:41 [BRIDGE_REJECTED] unsupported backup [list]
+[PASS] 1.5 Live PTY has MARKS_SESSION_ID & MARKS_SESSION_UUID
+    pid=9512 id=1/1 uuid=06795f4e-e1b2-4d34-8e2d-7532f4a1484d/06795f4e-e1b2-4d34-8e2d-7532f4a1484d
+[PASS] 2.1 marks-proxy --scope temp syncs 0600 proxy.env & redacts secret in status
+    -rw-------+ 1 10321 10321 416 Dec  2 09:16 /run/marks/net/proxy.env
+    scope=temporary
+    HTTP_PROXY=http://***@127.0.0.1:8899
+    HTTPS_PROXY=http://***@127.0.0.1:8899
+    ALL_PROXY=http://***@127.0.0.1:8899
+    NO_PROXY=localhost,127.0.0.1,::1
+[PASS] 2.2 marks-proxy --scope session takes over after --unset temp immediately
+    export HTTP_PROXY='http://127.0.0.1:8898' http_proxy='http://127.0.0.1:8898'
+    export HTTPS_PROXY='http://127.0.0.1:8898' https_proxy='http://127.0.0.1:8898'
+    export ALL_PROXY='http://127.0.0.1:8898' all_proxy='http://127.0.0.1:8898'
+    export NO_PROXY='localhost,127.0.0.1,::1' no_proxy='localhost,127.0.0.1,::1'
+    scope=session
+    HTTP_PROXY=http://127.0.0.1:8898
+    HTTPS_PROXY=http://127.0.0.1:8898
+    ALL_PROXY=http://127.0.0.1:8898
+    NO_PROXY=localhost,127.0.0.1,::1
+[PASS] 2.3 marks-proxy --unset --scope all clears proxy.env cleanly
+    proxy: disabled (no active configuration)unset HTTP_PROXY http_proxy
+    unset HTTPS_PROXY https_proxy
+    unset ALL_PROXY all_proxy
+[PASS] 2.4 security-audit.log records [BRIDGE_OP] proxy without LiveSecret42
+    2026-12-02 09:16:41 [BRIDGE_OP] proxy --set http://***@127.0.0.1:8899 --scope temp
+    2026-12-02 09:16:41 [BRIDGE_OP] proxy status
+    2026-12-02 09:16:41 [BRIDGE_OP] proxy --set http://127.0.0.1:8898 --scope session
+    2026-12-02 09:16:41 [BRIDGE_OP] proxy --unset --scope temp
+    2026-12-02 09:16:42 [BRIDGE_OP] proxy status
+    2026-12-02 09:16:42 [BRIDGE_OP] proxy --unset --scope all
+[FAIL] 3.1a Block deep nesting (>4)
+    uid=0(root) gid=0(root) groups=0(root),1007(log),1015(sdcard_rw),1023(media_rw),1028(sdcard_r),3001(net_bt_admin),3002(net_bt),3003(inet),3004(net_raw),9997(everybody) context=u:r:magisk:s0
+    RC=0
+[PASS] 3.1b Block multi-arg eval
+    asu: blocked destructive host-partition command
+    RC=126
+[PASS] 3.1c Block command-pos $()
+    asu: blocked destructive host-partition command
+    RC=126
+[PASS] 3.1d Block backtick subshell
+    asu: blocked destructive host-partition command
+    RC=126
+[PASS] 3.1e Block nsenter
+    asu: blocked destructive host-partition command
+    RC=126
+[PASS] 3.1f Block unshare
+    asu: blocked destructive host-partition command
+    RC=126
+[PASS] 3.1g Block reboot
+    asu: blocked destructive host-partition command
+    RC=126
+[PASS] 3.2a Benign control: asu id -> uid=0 & RC=0
+    uid=0(root) gid=0(root) groups=0(root),1007(log),1015(sdcard_rw),1023(media_rw),1028(sdcard_r),3001(net_bt_admin),3002(net_bt),3003(inet),3004(net_raw),9997(everybody) context=u:r:magisk:s0
+    RC=0
+[PASS] 3.2b Benign control: subshell arg echo -> aarch64 & RC=0
+    aarch64
+    RC=0
+[PASS] 3.3 arm64 Seccomp-BPF active in host-exec child (NoNewPrivs=1, Seccomp=2)
+    NoNewPrivs:	1
+    Seccomp:	2
+[PASS] 3.4 run/audit.log records fresh HOSTEXEC_BLOCKED entries
+    2026-12-02T01:16:42Z HOSTEXEC_BLOCKED pid=12667 cmd=sh argc=3
+    2026-12-02T01:16:42Z HOSTEXEC_BLOCKED pid=12673 cmd=sh argc=3
+    2026-12-02T01:16:42Z HOSTEXEC_BLOCKED pid=12679 cmd=nsenter argc=5
+    2026-12-02T01:16:42Z HOSTEXEC_BLOCKED pid=12685 cmd=unshare argc=3
+    2026-12-02T01:16:42Z HOSTEXEC_BLOCKED pid=12691 cmd=reboot argc=1
+    2026-12-02T01:16:42Z HOSTEXEC_ALLOW pid=12697 cmd=id argc=1
+    2026-12-02T01:16:42Z HOSTEXEC_ALLOW pid=12704 cmd=sh argc=3
+    2026-12-02T01:16:42Z HOSTEXEC_ALLOW pid=12708 cmd=grep argc=4
+[PASS] 4.1 WIFSTOPPED child killed cleanly (STOP_RC=137, <4s)
+    elapsed=0.05s
+    asu: host-exec child stopped unexpectedly; terminated
+    STOP_RC=137
+[PASS] 4.2 6 MiB stdin backpressure completes cleanly
+    elapsed=0.30s
+    6291456
+    PIPE_RC=0
+[PASS] 4.3 rootd.sock Slowloris 2s monotonic timeout & immediate recovery
+    slow_dt=2.11s (OSError=[Errno 32] Broken pipe at 2.11s) queued_PING=PONG(1.65s) post_PING=PONG(1.6ms)
+[PASS] 5.1 SAF marks-file-pick fails fast when app backgrounded
+    home_rc=0 focus=['mCurrentFocus=Window{321b493 u0 com.miui.home/com.miui.home.launcher.Launcher}', 'mFocusedApp=ActivityRecord{214926235 u0 com.miui.home/.launcher.Launcher t2}'] elapsed=0.02s fg_rc=0
+    ERR_UI_BACKGROUND: ERR_UI_BACKGROUND: 应用不在前台，无法弹出文件选择器
+    PICK_RC=1
+[PASS] 6.1 marks-doctor reports HEALTHY with rootd/ns/bridge/rootfs true
+    marks-doctor (HEALTHY):
+      rootd_alive=true rootd_pid=9483 alive_sessions=1 ns_ok=true
+      bridge_sock=true bridge_inflight=1 rootfs_ok=true
+      resolv_conf_servers=4 zombies=0
+      free_disk_mib=70734 pty_ring_mib=8
+      vibrate=true max_sessions=16
+      proxy=proxy: disabled (no active configuration)
+      logs=crash=0 stall=0 app=10929B io=159300B audit=2971B pty_raw=on(3881224B) pty_rx=583B pty_tx=7B pty_err=0 pty_slow=0 dropped=0
+      recent_audit:
+        2026-12-02 09:16:41 [BRIDGE_OP] proxy status
+        2026-12-02 09:16:41 [BRIDGE_OP] proxy --set http://127.0.0.1:8898 --scope session
+        2026-12-02 09:16:41 [BRIDGE_OP] proxy --unset --scope temp
+        2026-12-02 09:16:42 [BRIDGE_OP] proxy status
+        2026-12-02 09:16:42 [BRIDGE_OP] proxy --unset --scope all
+
+SUMMARY: 24/25 PASSED

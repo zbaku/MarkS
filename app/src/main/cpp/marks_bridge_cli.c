@@ -98,10 +98,9 @@ static bool is_local_private_file(const char *arg, char *resolved_out, size_t ca
     (void)cap;
     if (!arg || !*arg || strstr(arg, "://") || strncmp(arg, "mailto:", 7) == 0 || strncmp(arg, "tel:", 4) == 0) return false;
     if (!realpath(arg, resolved_out)) return false;
-    if (strncmp(resolved_out, "/sdcard/", 8) == 0 || strcmp(resolved_out, "/sdcard") == 0 ||
-        strncmp(resolved_out, "/storage/", 9) == 0) return false;
     struct stat st;
-    return stat(resolved_out, &st) == 0 && S_ISREG(st.st_mode);
+    if (stat(resolved_out, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    return st.st_size >= 0 && (uint64_t)st.st_size <= (uint64_t)MARKS_BRIDGE_MAX_BINARY;
 }
 
 static const char *resolve_op(const char *prog, int *argc, char ***argv, bool *is_clip_set, bool *is_clip_img) {
@@ -140,8 +139,8 @@ static const char *resolve_op(const char *prog, int *argc, char ***argv, bool *i
     if (!strcmp(prog, "marks-net-diag")) return "net_diag";
     if (!strcmp(prog, "marks-vibrate")) return "vibrate";
     if (!strcmp(prog, "marks-proxy")) return "proxy";
-    if (!strcmp(prog, "marks-backup")) return "backup";
     if (!strcmp(prog, "marks-doctor")) return "doctor";
+    if (!strcmp(prog, "marks-logs")) return "logs";
     return prog;
 }
 
@@ -195,34 +194,45 @@ int main(int argc, char **argv) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     char req_id[64];
     snprintf(req_id, sizeof(req_id), "%d-%lld-%ld", (int)getpid(), (long long)ts.tv_sec, ts.tv_nsec);
-    int timeout_ms = (!strcmp(op, "file_pick") || !strcmp(op, "file_copy") || !strcmp(op, "backup")) ? 120000 : 10000;
+    int timeout_ms = (!strcmp(op, "file_pick") || !strcmp(op, "file_copy")) ? 120000 : 10000;
 
     buf_t json = {0};
-    buf_appends(&json, "{\"protocol_version\":2,\"request_id\":"); buf_append_json_str(&json, req_id);
-    buf_appends(&json, ",\"operation\":"); buf_append_json_str(&json, op);
-    buf_appends(&json, ",\"payload_type\":"); buf_append_json_str(&json, ptype);
-    char tbuf[64]; snprintf(tbuf, sizeof(tbuf), ",\"timeout_ms\":%d,\"args\":[", timeout_ms);
-    buf_appends(&json, tbuf);
-    for (int i = 1; i < argc; i++) {
-        if (i > 1) buf_appends(&json, ",");
-        buf_append_json_str(&json, argv[i]);
+    bool json_ok = true;
+    json_ok = json_ok && buf_appends(&json, "{\"protocol_version\":2,\"request_id\":");
+    json_ok = json_ok && buf_append_json_str(&json, req_id);
+    json_ok = json_ok && buf_appends(&json, ",\"operation\":");
+    json_ok = json_ok && buf_append_json_str(&json, op);
+    json_ok = json_ok && buf_appends(&json, ",\"payload_type\":");
+    json_ok = json_ok && buf_append_json_str(&json, ptype);
+    char tbuf[64];
+    snprintf(tbuf, sizeof(tbuf), ",\"timeout_ms\":%d,\"args\":[", timeout_ms);
+    json_ok = json_ok && buf_appends(&json, tbuf);
+    for (int i = 1; i < argc && json_ok; i++) {
+        if (i > 1) json_ok = json_ok && buf_appends(&json, ",");
+        json_ok = json_ok && buf_append_json_str(&json, argv[i]);
     }
-    buf_appends(&json, "],\"meta\":{");
+    json_ok = json_ok && buf_appends(&json, "],\"meta\":{");
     char cwd[PATH_MAX];
     bool has_meta = false;
-    if (getcwd(cwd, sizeof(cwd))) {
-        buf_appends(&json, "\"cwd\":"); buf_append_json_str(&json, cwd); has_meta = true;
+    if (json_ok && getcwd(cwd, sizeof(cwd))) {
+        json_ok = json_ok && buf_appends(&json, "\"cwd\":") && buf_append_json_str(&json, cwd);
+        has_meta = true;
     }
     const char *sid = getenv("MARKS_SESSION_ID");
-    if (sid && *sid) {
-        if (has_meta) buf_appends(&json, ",");
-        buf_appends(&json, "\"session_id\":"); buf_append_json_str(&json, sid); has_meta = true;
+    if (json_ok && sid && *sid) {
+        if (has_meta) json_ok = json_ok && buf_appends(&json, ",");
+        json_ok = json_ok && buf_appends(&json, "\"session_id\":") && buf_append_json_str(&json, sid);
+        has_meta = true;
     }
-    if (staged_name[0]) {
-        if (has_meta) buf_appends(&json, ",");
-        buf_appends(&json, "\"staged_filename\":"); buf_append_json_str(&json, staged_name);
+    if (json_ok && staged_name[0]) {
+        if (has_meta) json_ok = json_ok && buf_appends(&json, ",");
+        json_ok = json_ok && buf_appends(&json, "\"staged_filename\":") && buf_append_json_str(&json, staged_name);
     }
-    buf_appends(&json, "}}");
+    json_ok = json_ok && buf_appends(&json, "}}");
+    if (!json_ok || !json.data || json.len > MARKS_BRIDGE_MAX_JSON) {
+        fprintf(stderr, "marks-bridge: request metadata invalid or exceeds %u bytes\n", MARKS_BRIDGE_MAX_JSON);
+        free(json.data); free(bin.data); return 1;
+    }
 
     int fd = connect_bridge();
     if (fd < 0) {

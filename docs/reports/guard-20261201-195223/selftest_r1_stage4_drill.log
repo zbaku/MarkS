@@ -1,0 +1,23 @@
+=== STAGE4_DRILL_START ===
+ROOTD_PID=21669
+ASU_ID=uid=0(root) gid=0(root) groups=0(root),1007(log),1015(sdcard_rw),1023(media_rw),1028(sdcard_r),3001(net_bt_admin),3002(net_bt),3003(inet),3004(net_raw),9997(everybody) context=u:r:magisk:s0
+ASU_FALSE_RC=1
+ASU_PWD=/storage/emulated/0
+LOGCAT_ORPHANS=0
+
+CLIP_TEXT=hello-中文-42
+CLIP_PNG_HEAD=89504e47
+notified id=42notified id=42notified id=42notified id=42notified id=42notified id=42MEDIA_SCAN=/storage/emulated/0/Claude/03-代码项目/MarkS/.tmp_stage4_drill.log -> content://media/external_primary/file/106056
+NOTIFY_RES=notified id=42
+FILE_COPY=copied 13 bytes
+FILE_INFO=name=.tmp_s4_src.txt size=13 mime=text/plain path=/storage/emulated/0/.tmp_s4_src.txt
+PRIV_BLOCK_RC=1
+DEV_INFO={    "androidVersion": "16",    "sdkInt": 36,    "model": "25060RK16C",    "abi": "arm64-v8a",    "freeStorageBytes": 75722502144,    "batteryPct": 51,    "charging": false,    "networkType": "cellular",    "connected": true}
+NET_DIAG_OK=1
+VIBRATE_STATUS=vibrate=disabled
+PROXY_STATUS=scope=persistent HTTP_PROXY=http://***@127.0.0.1:8888 HTTPS_PROXY=http://***@127.0.0.1:8888 ALL_PROXY=http://***@127.0.0.1:8888 NO_PROXY=localhost,127.0.0.1,::1
+RESOLV_HEAD=options timeout:1 attempts:2|nameserver 172.19.0.2|
+DOCTOR_OK=1
+
+PNG_FALLBACK=/tmp/marks-shared/clip-999888.png
+STAGE4_DRILL=PASS

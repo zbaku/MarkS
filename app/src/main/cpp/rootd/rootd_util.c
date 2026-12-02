@@ -86,20 +86,83 @@ int rootd_send_fd(int sock, int fd_to_send) {
     return sendmsg(sock, &msg, 0) < 0 ? -1 : 0;
 }
 
+void rootd_set_socket_timeouts(int fd, int rcv_ms, int snd_ms) {
+    if (fd < 0) return;
+    if (rcv_ms >= 0) {
+        struct timeval tv = {
+            .tv_sec = rcv_ms / 1000,
+            .tv_usec = (suseconds_t)(rcv_ms % 1000) * 1000,
+        };
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    }
+    if (snd_ms >= 0) {
+        struct timeval tv = {
+            .tv_sec = snd_ms / 1000,
+            .tv_usec = (suseconds_t)(snd_ms % 1000) * 1000,
+        };
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+}
+
 int rootd_recv_fd(int sock) {
+    if (sock < 0) return -1;
+    for (;;) {
+        struct pollfd pfd = { .fd = sock, .events = POLLIN, .revents = 0 };
+        int prc = poll(&pfd, 1, 2000);
+        if (prc < 0 && errno == EINTR) continue;
+        if (prc <= 0) return -1;
+        break;
+    }
+
     char dummy = 0;
     struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
-    char cbuf[CMSG_SPACE(sizeof(int))];
+    char cbuf[CMSG_SPACE(sizeof(int) * 4)];
     memset(cbuf, 0, sizeof(cbuf));
     struct msghdr msg = {0};
-    msg.msg_iov = &iov; msg.msg_iovlen = 1;
-    msg.msg_control = cbuf; msg.msg_controllen = sizeof(cbuf);
-    if (recvmsg(sock, &msg, 0) <= 0) return -1;
-    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-    if (!cm || cm->cmsg_type != SCM_RIGHTS) return -1;
-    int fd = -1;
-    memcpy(&fd, CMSG_DATA(cm), sizeof(int));
-    return fd;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    ssize_t n;
+    do {
+        n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) return -1;
+
+    int received[16];
+    int rec_count = 0;
+    bool bad_cmsg = (msg.msg_flags & MSG_CTRUNC) != 0;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) {
+            bad_cmsg = true;
+            continue;
+        }
+        if ((size_t)cm->cmsg_len < CMSG_LEN(sizeof(int)) ||
+            (((size_t)cm->cmsg_len - CMSG_LEN(0)) % sizeof(int)) != 0) {
+            bad_cmsg = true;
+            continue;
+        }
+        size_t count = ((size_t)cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        const unsigned char *data = CMSG_DATA(cm);
+        for (size_t i = 0; i < count; i++) {
+            int fd = -1;
+            memcpy(&fd, data + i * sizeof(int), sizeof(int));
+            if (fd >= 0) {
+                if (rec_count < (int)(sizeof(received) / sizeof(received[0]))) {
+                    received[rec_count++] = fd;
+                } else {
+                    close(fd);
+                    bad_cmsg = true;
+                }
+            }
+        }
+    }
+    if (bad_cmsg || rec_count != 1) {
+        for (int i = 0; i < rec_count; i++) close(received[i]);
+        return -1;
+    }
+    return received[0];
 }
 
 int rootd_create_unix_listener(const char *path, uid_t owner_uid, gid_t owner_gid, mode_t mode) {
@@ -168,25 +231,108 @@ bool rootd_verify_container_peer(int fd, pid_t *out_pid) {
     return ns_container.st_dev == ns_peer.st_dev && ns_container.st_ino == ns_peer.st_ino;
 }
 
-int rootd_read_line_fd(int fd, char *buf, size_t cap) {
+static long long util_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
+
+int rootd_read_line_fd_timeout(int fd, char *buf, size_t cap, int total_timeout_ms) {
+    if (!buf || cap < 2) return -1;
     size_t off = 0;
+    long long deadline = (total_timeout_ms >= 0) ? (util_mono_ms() + total_timeout_ms) : -1;
+    bool use_peek = true;
+
     while (off + 1 < cap) {
+        int wait_ms = -1;
+        if (deadline >= 0) {
+            long long rem = deadline - util_mono_ms();
+            if (rem <= 0) {
+                buf[off] = '\0';
+                return -1;
+            }
+            wait_ms = (rem > 60000LL) ? 60000 : (int)rem;
+        }
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int prc = poll(&pfd, 1, 2000);
-        if (prc <= 0) { if (prc < 0 && errno == EINTR) continue; return -1; }
+        int prc = poll(&pfd, 1, wait_ms);
+        if (prc < 0 && errno == EINTR) continue;
+        if (prc <= 0) {
+            buf[off] = '\0';
+            return -1;
+        }
+
+        if (use_peek) {
+            char peek[256];
+            size_t avail = (cap - 1u) - off;
+            size_t chunk = (avail < sizeof(peek)) ? avail : sizeof(peek);
+            ssize_t pn = recv(fd, peek, chunk, MSG_PEEK);
+            if (pn < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (errno == ENOTSOCK || errno == EOPNOTSUPP) {
+                    use_peek = false;
+                } else {
+                    buf[off] = '\0';
+                    return -1;
+                }
+            } else if (pn == 0) {
+                break;
+            } else {
+                const void *nl = memchr(peek, '\n', (size_t)pn);
+                size_t to_consume = nl ? (size_t)(((const char *)nl - peek) + 1) : (size_t)pn;
+                ssize_t rn;
+                do {
+                    rn = read(fd, buf + off, to_consume);
+                } while (rn < 0 && errno == EINTR);
+                if (rn < 0) {
+                    buf[off] = '\0';
+                    return -1;
+                }
+                if (rn == 0) break;
+                if (nl && (size_t)rn == to_consume) {
+                    size_t line_end = off + (size_t)rn - 1u;
+                    if (line_end > 0 && buf[line_end - 1u] == '\r') line_end--;
+                    buf[line_end] = '\0';
+                    return (int)line_end;
+                }
+                for (ssize_t i = 0; i < rn; i++) {
+                    if (buf[off + (size_t)i] == '\n') {
+                        size_t line_end = off + (size_t)i;
+                        if (line_end > 0 && buf[line_end - 1u] == '\r') line_end--;
+                        buf[line_end] = '\0';
+                        return (int)line_end;
+                    }
+                }
+                off += (size_t)rn;
+                continue;
+            }
+        }
+
         char c = 0;
         ssize_t n = read(fd, &c, 1);
-        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            buf[off] = '\0';
+            return -1;
+        }
         if (n == 0) break;
         if (c == '\n') {
+            if (off > 0 && buf[off - 1] == '\r') off--;
             buf[off] = '\0';
-            if (off > 0 && buf[off - 1] == '\r') buf[off - 1] = '\0';
             return (int)off;
         }
         buf[off++] = c;
     }
+
+    if (off + 1 >= cap) {
+        buf[off] = '\0';
+        return -1;
+    }
     buf[off] = '\0';
     return (off > 0) ? (int)off : -1;
+}
+
+int rootd_read_line_fd(int fd, char *buf, size_t cap) {
+    return rootd_read_line_fd_timeout(fd, buf, cap, 2000);
 }
 
 void rootd_audit_write(const char *event, pid_t peer_pid, const char *detail) {

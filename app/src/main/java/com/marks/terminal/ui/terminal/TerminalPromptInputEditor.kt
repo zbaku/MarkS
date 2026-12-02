@@ -536,9 +536,7 @@ object TerminalPromptInputEditor {
         if (s == 0 && e >= line.text.length) {
             return byteArrayOf(0x05, 0x15)
         }
-        if (e == line.text.length && e > cur) {
-            out.add(0x05) // Ctrl+E
-        } else if (e > cur) {
+        if (e > cur) {
             val steps = line.text.codePointCount(cur, e)
             repeat(steps) { out.add(0x1B); out.add('['.code.toByte()); out.add('C'.code.toByte()) }
         } else if (e < cur) {
@@ -554,8 +552,6 @@ object TerminalPromptInputEditor {
         val target = targetOffset.coerceIn(0, line.text.length)
         val cur = line.cursorOffset.coerceIn(0, line.text.length)
         if (target == cur) return ByteArray(0)
-        if (!line.isBoxedTui && target == 0) return byteArrayOf(0x01) // Ctrl+A
-        if (!line.isBoxedTui && target == line.text.length) return byteArrayOf(0x05) // Ctrl+E
         val out = ArrayList<Byte>()
         if (target > cur) {
             repeat(line.text.codePointCount(cur, target)) {

@@ -8,7 +8,9 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import com.marks.terminal.vt.GhosttyNative
+import com.marks.terminal.vt.ResolvedThemeTokens
 import com.marks.terminal.vt.TerminalSnapshot
+import com.marks.terminal.vt.TerminalTheme
 import kotlin.math.max
 import kotlin.math.min
 
@@ -26,11 +28,11 @@ class SelectionLoupeRenderer(
 
     private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xFF0A0D13.toInt()
+        color = 0xFF0B0B0B.toInt()
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0x7879C1FF
+        color = 0x785B9DFF
     }
     private val innerGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -39,20 +41,28 @@ class SelectionLoupeRenderer(
     private val cellBgPaint = Paint()
     private val selFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x525BA8FF
+        color = 0x525B9DFF
     }
     private val cursorGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0x455BA8FF
+        color = 0x455B9DFF
     }
     private val cursorCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = 0xFF7CC4FF.toInt()
+        color = 0xFF5B9DFF.toInt()
     }
     private val vignettePaint = Paint()
     private val boldTf = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     private val italicTf = Typeface.create(Typeface.MONOSPACE, Typeface.ITALIC)
     private val boldItalicTf = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD_ITALIC)
+
+    fun applyThemeTokens(tokens: ResolvedThemeTokens) {
+        val accent = tokens.accent
+        borderPaint.color = (accent and 0x00FFFFFF) or (0x78 shl 24)
+        selFillPaint.color = tokens.selection
+        cursorGlowPaint.color = (accent and 0x00FFFFFF) or (0x45 shl 24)
+        cursorCorePaint.color = accent
+    }
 
     fun draw(
         canvas: Canvas,
@@ -68,6 +78,12 @@ class SelectionLoupeRenderer(
         gridOriginY: Float = 0f,
     ) {
         if (!anchor.hasSelection || !anchor.isDragging || viewWidth <= 0 || viewHeight <= 0) return
+
+        val defBg = if (snap.defaultBgArgb != 0) snap.defaultBgArgb else 0xFF000000.toInt()
+        val lightBg = TerminalTheme.isLight(defBg)
+        val selFg = if (lightBg) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        bodyPaint.color = defBg
+        innerGlowPaint.color = if (lightBg) 0x1E000000 else 0x1EFFFFFF
 
         val isStart = anchor.activeHandle == SelectionHandleHit.START
         val focusX = if (isStart) anchor.startX else anchor.endX
@@ -103,7 +119,7 @@ class SelectionLoupeRenderer(
         clipPath.reset()
         clipPath.addRoundRect(loupeRect, cornerR, cornerR, Path.Direction.CW)
         canvas.clipPath(clipPath)
-        canvas.drawColor(0xFF05070B.toInt())
+        canvas.drawColor(defBg)
 
         canvas.translate(loupeCx, loupeCy)
         canvas.scale(zoom, zoom)
@@ -128,7 +144,7 @@ class SelectionLoupeRenderer(
                 snap.cellBgArgb(r, effCol)
             }
             val cellLeft = c * cellW
-            if (cellBg != 0 && cellBg != 0xFF000000.toInt()) {
+            if (cellBg != 0 && cellBg != defBg) {
                 cellBgPaint.color = cellBg
                 canvas.drawRect(cellLeft, rTop, cellLeft + cellW, rTop + cellH, cellBgPaint)
             }
@@ -143,7 +159,7 @@ class SelectionLoupeRenderer(
             if (wide == GhosttyNative.CELL_WIDE_SPACER_TAIL || wide == GhosttyNative.CELL_WIDE_SPACER_HEAD) continue
             val cp = snap.cellCodepointOrPool(r, c)
             if (cp == 0 || cp == 0x20 || (flags and GhosttyNative.SNAP_FLAG_INVISIBLE) != 0) continue
-            val fg = if (isSelected) 0xFFFFFFFF.toInt()
+            val fg = if (isSelected) selFg
             else if ((flags and GhosttyNative.SNAP_FLAG_INVERSE) != 0) snap.cellBgArgb(r, c)
             else snap.cellFgArgb(r, c)
             val bold = (flags and GhosttyNative.SNAP_FLAG_BOLD) != 0
@@ -180,9 +196,11 @@ class SelectionLoupeRenderer(
         canvas.save()
         canvas.clipPath(clipPath)
         val fadeW = 16f * dp
-        vignettePaint.shader = LinearGradient(left, top, left + fadeW, top, 0xCC06080D.toInt(), 0x0006080D, Shader.TileMode.CLAMP)
+        val vignetteSolid = (defBg and 0x00FFFFFF) or 0xCC000000.toInt()
+        val vignetteClear = defBg and 0x00FFFFFF
+        vignettePaint.shader = LinearGradient(left, top, left + fadeW, top, vignetteSolid, vignetteClear, Shader.TileMode.CLAMP)
         canvas.drawRect(left, top, left + fadeW, bottom, vignettePaint)
-        vignettePaint.shader = LinearGradient(right - fadeW, top, right, top, 0x0006080D, 0xCC06080D.toInt(), Shader.TileMode.CLAMP)
+        vignettePaint.shader = LinearGradient(right - fadeW, top, right, top, vignetteClear, vignetteSolid, Shader.TileMode.CLAMP)
         canvas.drawRect(right - fadeW, top, right, bottom, vignettePaint)
         canvas.restore()
 

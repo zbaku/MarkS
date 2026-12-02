@@ -49,7 +49,7 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeEncodeKey(
         pthread_mutex_lock(&s->write_lock);
         if (s->sock_fd >= 0) {
             had_sock = true;
-            wrc = vt_write_all_fd(s->sock_fd, buf, written);
+            wrc = vt_write_session(s, buf, written);
         }
         pthread_mutex_unlock(&s->write_lock);
         if (had_sock && wrc < 0) {
@@ -101,7 +101,7 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeEncodeMouse(
         pthread_mutex_lock(&s->write_lock);
         if (s->sock_fd >= 0) {
             had_sock = true;
-            wrc = vt_write_all_fd(s->sock_fd, buf, written);
+            wrc = vt_write_session(s, buf, written);
         }
         pthread_mutex_unlock(&s->write_lock);
         if (had_sock && wrc < 0) {
@@ -173,7 +173,7 @@ Java_com_marks_terminal_vt_GhosttyNative_nativePasteText(
             pthread_mutex_lock(&s->write_lock);
             if (s->sock_fd >= 0) {
                 had_sock = true;
-                rc = vt_write_all_fd(s->sock_fd, utf, utf_len);
+                rc = vt_write_session(s, utf, utf_len);
             }
             pthread_mutex_unlock(&s->write_lock);
             if (rc == 0) {
@@ -252,12 +252,14 @@ Java_com_marks_terminal_vt_GhosttyNative_nativeSelectionGesture(
     }
     if (!ev) { pthread_mutex_unlock(&s->lock); return JNI_FALSE; }
 
-    uint16_t cx = (uint16_t)(col < 0 ? 0 : (col >= s->cols ? s->cols - 1 : col));
-    uint32_t cy = (uint32_t)(row < 0 ? 0 : (row >= s->rows ? s->rows - 1 : row));
-    GhosttyGridRef ref = {0};
-    GhosttyPoint pt = { .tag = GHOSTTY_POINT_TAG_VIEWPORT, .value = { .coordinate = { .x = cx, .y = cy } } };
-    if (ghostty_terminal_grid_ref(s->terminal, pt, &ref) == GHOSTTY_SUCCESS) {
-        ghostty_selection_gesture_event_set(ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+    if (event_type != GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DEEP_PRESS) {
+        uint16_t cx = (uint16_t)(col < 0 ? 0 : (col >= s->cols ? s->cols - 1 : col));
+        uint32_t cy = (uint32_t)(row < 0 ? 0 : (row >= s->rows ? s->rows - 1 : row));
+        GhosttyGridRef ref = {0};
+        GhosttyPoint pt = { .tag = GHOSTTY_POINT_TAG_VIEWPORT, .value = { .coordinate = { .x = cx, .y = cy } } };
+        if (ghostty_terminal_grid_ref(s->terminal, pt, &ref) == GHOSTTY_SUCCESS) {
+            ghostty_selection_gesture_event_set(ev, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
+        }
     }
     if (event_type == GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS ||
         event_type == GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DRAG) {

@@ -65,12 +65,12 @@ data class AttachHeader(
 ) {
     companion object {
         fun parse(line: String): AttachHeader? {
-            if (!line.startsWith("OK")) return null
-            val parts = line.trim().split(' ')
-            val replay = parts.getOrNull(1)?.toLongOrNull() ?: 0L
-            val seq = parts.getOrNull(2)?.toLongOrNull() ?: 0L
-            val trunc = (parts.getOrNull(3)?.toIntOrNull() ?: 0) != 0
-            return AttachHeader(replay, seq, trunc)
+            val parts = line.trim().split(' ').filter { it.isNotEmpty() }
+            if (parts.size != 4 || parts[0] != "OK") return null
+            val replay = parts[1].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+            val seq = parts[2].toLongOrNull()?.takeIf { it >= 0L } ?: return null
+            val truncInt = parts[3].toIntOrNull()?.takeIf { it == 0 || it == 1 } ?: return null
+            return AttachHeader(replay, seq, truncInt != 0)
         }
     }
 }

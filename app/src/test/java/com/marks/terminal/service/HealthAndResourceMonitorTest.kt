@@ -60,13 +60,16 @@ class HealthAndResourceMonitorTest {
             zombieCount = 0,
             resource = ResourceSnapshot(2, 16, 1024L, 0L, 4L * 1024 * 1024, 10L * 1024 * 1024 * 1024, 0),
             recentAudit = listOf("OPENAI_API_KEY=sk-secret-999", "-----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----"),
+            logsSummary = "crash=0 stall=1 app=128B io=64B pty_raw=off(0B) Bearer tok_in_logs",
         )
         val formatted = TerminalHealthMonitor.formatDoctorReport(report, "HTTP_PROXY=http://u:mypass@127.0.0.1:8080")
         assertFalse(formatted.contains("sk-secret-999"))
         assertFalse(formatted.contains("mypass"))
         assertFalse(formatted.contains("ABC\n-----END"))
+        assertFalse(formatted.contains("tok_in_logs"))
         assertTrue(formatted.contains("http://***@127.0.0.1:8080"))
         assertTrue(formatted.contains("[REDACTED_PRIVATE_KEY]"))
+        assertTrue(formatted.contains("logs=crash=0 stall=1"))
     }
 
     @Test

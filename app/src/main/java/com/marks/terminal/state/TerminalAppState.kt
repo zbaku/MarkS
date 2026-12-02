@@ -11,37 +11,132 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import com.marks.terminal.service.BackupScope
+import com.marks.terminal.BuildConfig
 import com.marks.terminal.service.BridgeClipboardAndInfo
-import com.marks.terminal.service.ContainerBackupManager
 import com.marks.terminal.service.DebugSelfTestRunner
+import com.marks.terminal.service.LogsBridgeHandler
+import com.marks.terminal.service.LogsSummary
+import com.marks.terminal.service.MarksDiagnostics
+import com.marks.terminal.service.MarksLog
 import com.marks.terminal.service.RootDaemonManager
 import com.marks.terminal.service.RootdSessionInfo
 import com.marks.terminal.service.RootfsInstaller
 import com.marks.terminal.service.TerminalForegroundService
-import com.marks.terminal.ui.ContainerBackupItemUi
 import com.marks.terminal.ui.ExtraKeyAction
 import com.marks.terminal.ui.SessionUiItem
 import com.marks.terminal.ui.terminal.GhosttyTerminalView
 import com.marks.terminal.ui.terminal.SelectionAnchorRect
+import com.marks.terminal.vt.CursorEffect
+import com.marks.terminal.vt.CursorShape
 import com.marks.terminal.vt.GhosttyNative
 import com.marks.terminal.vt.GhosttySession
+import com.marks.terminal.vt.TerminalTheme
+import com.marks.terminal.vt.ThemeAppearance
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-enum class ContainerResetKind { REBUILD_BASE, RESTORE_DEFAULT, CLEAR_ALL }
-enum class AppBootState { IDLE, INSTALLING, RESETTING, RESTORING, CONNECTING, READY, ERROR }
+internal inline fun <S> attachOrReuseSession(
+    id: Int,
+    uuid: String,
+    sessionMap: MutableMap<Int, S>,
+    sessionUuidMap: MutableMap<Int, String>,
+    isAlive: (S) -> Boolean,
+    closeSession: (S) -> Unit,
+    attachNew: () -> S?,
+    onAttached: (Int) -> Unit = {},
+    onDetached: (Int) -> Unit = {},
+): S? {
+    val existing = sessionMap[id]
+    if (existing != null) {
+        if (sessionUuidMap[id] == uuid && isAlive(existing)) {
+            onAttached(id)
+            return existing
+        }
+        sessionMap.remove(id, existing)
+        sessionUuidMap.remove(id)
+        runCatching { closeSession(existing) }
+    }
+    val fresh = attachNew()
+    if (fresh != null) {
+        sessionMap[id] = fresh
+        sessionUuidMap[id] = uuid
+        onAttached(id)
+        return fresh
+    }
+    onDetached(id)
+    return null
+}
+
+internal fun resolveSnapshotDims(
+    sessionCols: Int,
+    sessionRows: Int,
+    recordCols: Int,
+    recordRows: Int,
+    fallbackCols: Int,
+    fallbackRows: Int,
+): Pair<Int, Int> = when {
+    sessionCols > 0 && sessionRows > 0 -> sessionCols to sessionRows
+    recordCols > 0 && recordRows > 0 -> recordCols to recordRows
+    else -> fallbackCols.coerceAtLeast(1) to fallbackRows.coerceAtLeast(1)
+}
+
+internal fun launchExclusiveOp(
+    scope: CoroutineScope,
+    mutex: Mutex,
+    onBusy: () -> Unit,
+    onBusyChanged: (Boolean) -> Unit,
+    block: suspend () -> Unit,
+): Boolean {
+    if (!scope.coroutineContext.isActive) return false
+    val owner = Any()
+    if (!mutex.tryLock(owner)) {
+        onBusy()
+        return false
+    }
+    val released = AtomicBoolean(false)
+    fun release() {
+        if (released.compareAndSet(false, true)) {
+            try {
+                onBusyChanged(false)
+            } finally {
+                mutex.unlock(owner)
+            }
+        }
+    }
+    onBusyChanged(true)
+    return try {
+        val job = scope.launch {
+            try {
+                block()
+            } finally {
+                release()
+            }
+        }
+        job.invokeOnCompletion { release() }
+        if (!scope.coroutineContext.isActive) {
+            release()
+        }
+        true
+    } catch (t: Throwable) {
+        release()
+        throw t
+    }
+}
 
 internal sealed interface SessionReconnectOutcome<out T> {
     data class Reattached<T>(val session: T) : SessionReconnectOutcome<T>
@@ -82,19 +177,35 @@ internal suspend fun <T> executeBoundedSessionReconnect(
     return if (lastAlive) SessionReconnectOutcome.Detached else SessionReconnectOutcome.Exited(0, 0)
 }
 
+private class LazyPrefsSessionMetaStore(
+    prefsProvider: () -> android.content.SharedPreferences,
+) : SessionMetaStore {
+    private val delegate by lazy { SharedPreferencesSessionMetaStore(prefsProvider()) }
+    override fun get(uuid: String): SessionMeta? = delegate.get(uuid)
+    override fun put(meta: SessionMeta) = delegate.put(meta)
+    override fun remove(uuid: String) = delegate.remove(uuid)
+    override fun loadAll(): Map<String, SessionMeta> = delegate.loadAll()
+    override fun getLastActiveUuid(): String? = delegate.getLastActiveUuid()
+    override fun setLastActiveUuid(uuid: String?) = delegate.setLastActiveUuid(uuid)
+    override fun markActive(uuid: String, activeAtMs: Long) = delegate.markActive(uuid, activeAtMs)
+    override fun pruneExcept(activeUuids: Set<String>) = delegate.pruneExcept(activeUuids)
+}
+
 @Stable
 class TerminalAppState(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val onDrawerToggle: (Boolean) -> Unit,
 ) {
-    private val prefs = context.getSharedPreferences("marks_prefs", Context.MODE_PRIVATE)
-    private val sockPath = RootDaemonManager.socketPath(context)
+    private val prefs by lazy { context.applicationContext.getSharedPreferences("marks_prefs", Context.MODE_PRIVATE) }
+    private val resolvedFilesDir: File = MarksDiagnostics.cachedFilesDir ?: context.filesDir
+    private val sockPath = File(resolvedFilesDir, "run/rootd.sock").absolutePath
     private val sessionMap = ConcurrentHashMap<Int, GhosttySession>()
+    private val sessionUuidMap = ConcurrentHashMap<Int, String>()
     private data class PtyResizeSpec(val sessionId: Int, val cols: Int, val rows: Int, val wPx: Int, val hPx: Int)
     private val ptyResizeMutex = Mutex()
     private val bootOpMutex = Mutex()
     private val snapshotIoMutex = Mutex()
+    private val snapshotSaveScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionAttachMutex = Mutex()
     private val reconnectingIds = ConcurrentHashMap.newKeySet<Int>()
     private val desiredPtyResize = AtomicReference<PtyResizeSpec?>(null)
@@ -103,145 +214,201 @@ class TerminalAppState(
     private var pendingDebugView: String? = null
     private var pendingDebugAction: String? = null
     private var pendingFocusSessionId: Int? = null
+    private var prefsHydrated = false
     private var viewportState by mutableStateOf(ScrollViewportState())
 
-    val scrollbackManager = TerminalScrollbackManager(context)
-    val backupManager = ContainerBackupManager(context)
-    val backupItems = mutableStateListOf<ContainerBackupItemUi>()
-    val lifecycleManager = SessionLifecycleManager(RootdDaemonSessionBackend(sockPath), SharedPreferencesSessionMetaStore(prefs))
-    val searchController = TerminalSearchController(scope) { snap ->
-        searchActive = snap.active; searchQuery = snap.query; searchCaseSensitive = snap.caseSensitive
-        searchCurrent = snap.current; searchTotal = snap.total; terminalViewRef?.setSearchHighlights(snap.highlights)
-    }
+    val scrollbackManager = TerminalScrollbackManager(File(resolvedFilesDir, "vt_snapshots"))
+    val lifecycleManager = SessionLifecycleManager(RootdDaemonSessionBackend(sockPath), LazyPrefsSessionMetaStore { prefs })
 
     var bootStatus by mutableStateOf("正在初始化 MarkS...")
     var bootError by mutableStateOf<String?>(null)
     var isReady by mutableStateOf(false)
-    var bootState by mutableStateOf(AppBootState.IDLE)
+    var isHeavyBootWork by mutableStateOf(false)
+        private set
     var isContainerBusy by mutableStateOf(false)
     val sessionItems = mutableStateListOf<SessionUiItem>()
     var activeSessionId by mutableStateOf<Int?>(null)
     var ctrlActive by mutableStateOf(false)
     var altActive by mutableStateOf(false)
-    private val initialFontSizeSp = initAndResolveFontSize(context, prefs)
-    var fontSizeSp by mutableFloatStateOf(initialFontSizeSp)
-    var terminalCols by mutableIntStateOf(prefs.getInt("full_cols", estimateGrid(context, fontSizeSp).first))
-    var terminalRows by mutableIntStateOf(prefs.getInt("full_rows", estimateGrid(context, fontSizeSp).second))
+    private val initialAdaptiveFontSizeSp = computeAdaptiveDefaultFontSize(context)
+    var fontSizeSp by mutableFloatStateOf(initialAdaptiveFontSizeSp)
+    var terminalCols by mutableIntStateOf(estimateGrid(context, initialAdaptiveFontSizeSp).first)
+    var terminalRows by mutableIntStateOf(estimateGrid(context, initialAdaptiveFontSizeSp).second)
+
+    private val unregisterRawIoListener: () -> Unit = MarksDiagnostics.registerRawRecordingListener { enabled ->
+        if (scope.coroutineContext.isActive) {
+            scope.launch(Dispatchers.Main) { rawPtyRecording = enabled }
+        }
+        applyRawIoRecordingToActiveSessions(enabled)
+    }
+
+    init {
+        MarksDiagnostics.registerPtyStatsProvider {
+            sessionMap.values.mapNotNull { runCatching { it.getIoStats() }.getOrNull() }
+        }
+    }
 
     var showSettings by mutableStateOf(false)
-    var showContainerManage by mutableStateOf(false)
-    var searchActive by mutableStateOf(false)
-    var searchQuery by mutableStateOf("")
-    var searchCaseSensitive by mutableStateOf(false)
-    var searchCurrent by mutableIntStateOf(0)
-    var searchTotal by mutableIntStateOf(0)
+    var vibrationEnabled by mutableStateOf(false)
+        private set
+    var rawPtyRecording by mutableStateOf(MarksDiagnostics.isRawPtyRecordingEnabled())
+        private set
+    var logsSummary by mutableStateOf<LogsSummary?>(null)
+    var isRootdHealthy by mutableStateOf(true)
+    var isBridgeListeningUi by mutableStateOf(false)
+    var debugBootPreview by mutableStateOf<String?>(null)
     var selectionAnchor by mutableStateOf(SelectionAnchorRect())
     var isScrolledOffBottom by mutableStateOf(false)
-    var unreadScrollLines by mutableIntStateOf(0)
+        private set
     var toastMessage by mutableStateOf<String?>(null)
+    var themeAppearance by mutableStateOf(ThemeAppearance())
+        private set
+    val terminalTheme: TerminalTheme get() = themeAppearance.theme
+    var initialOpenThemeSettings by mutableStateOf(false)
+        private set
 
     fun socketPathValue(): String = sockPath
     fun ghosttySession(id: Int): GhosttySession? = sessionMap[id]
-    fun bindTerminalView(view: GhosttyTerminalView) { terminalViewRef = view; activeSessionId?.let { view.attachSession(sessionMap[it]) } }
+    fun bindTerminalView(view: GhosttyTerminalView) {
+        terminalViewRef = view
+        view.setThemeAppearance(themeAppearance)
+        activeSessionId?.let { view.attachSession(sessionMap[it]) }
+    }
 
-    fun startOrReconnect(resetKind: ContainerResetKind?) {
+    fun startOrReconnect(resetContainer: Boolean = false) {
         launchExclusiveContainerOp {
-            startOrReconnectLocked(resetKind)
+            startOrReconnectLocked(resetContainer)
         }
     }
 
     private fun launchExclusiveContainerOp(block: suspend () -> Unit) {
-        if (!scope.coroutineContext.isActive) return
-        if (!bootOpMutex.tryLock()) {
-            showToast("操作正在进行中")
-            return
-        }
-        isContainerBusy = true
-        val job = scope.launch {
-            try {
-                block()
-            } finally {
-                isContainerBusy = false
-                bootOpMutex.unlock()
-            }
-        }
-        if (job.isCancelled) {
-            isContainerBusy = false
-            runCatching { bootOpMutex.unlock() }
-        }
+        launchExclusiveOp(
+            scope = scope,
+            mutex = bootOpMutex,
+            onBusy = { showToast("操作正在进行中") },
+            onBusyChanged = { busy -> isContainerBusy = busy },
+            block = block,
+        )
     }
 
-    private suspend fun startOrReconnectLocked(resetKind: ContainerResetKind?) {
+    private suspend fun startOrReconnectLocked(resetContainer: Boolean) {
         isReady = false
         bootError = null
-        bootState = if (resetKind != null) AppBootState.RESETTING else AppBootState.INSTALLING
+        isHeavyBootWork = resetContainer
         try {
             withContext(Dispatchers.IO) {
-                if (resetKind != null) performResetOnIo(resetKind) else RootfsInstaller.ensureInstalled(context) { updateBootStatus(it) }
-                withContext(Dispatchers.Main) { bootState = AppBootState.CONNECTING }
+                if (!prefsHydrated) {
+                    val loadedSp = initAndResolveFontSize(context, prefs)
+                    val est = estimateGrid(context, loadedSp)
+                    val loadedCols = prefs.getInt("full_cols", est.first)
+                    val loadedRows = prefs.getInt("full_rows", est.second)
+                    val loadedVibrate = BridgeClipboardAndInfo.isVibrateEnabled(context)
+                    val loadedRawIo = MarksDiagnostics.isRawPtyRecordingEnabled()
+                    val loadedTheme = TerminalTheme.resolve(prefs.getString(KEY_SELECTED_THEME, null))
+                    val loadedShape = CursorShape.fromId(prefs.getString(KEY_CURSOR_SHAPE, null))
+                        ?: loadedTheme.defaultCursorShape
+                    val loadedEffect = CursorEffect.fromId(prefs.getString(KEY_CURSOR_EFFECT, null))
+                        ?: loadedTheme.defaultCursorEffect
+                    val loadedOled = prefs.getBoolean(KEY_PURE_BLACK_OLED, false)
+                    val loadedAppearance = ThemeAppearance(
+                        theme = loadedTheme,
+                        cursorShape = loadedShape,
+                        cursorEffect = loadedEffect,
+                        pureBlackOled = loadedOled,
+                    )
+                    prefsHydrated = true
+                    withContext(Dispatchers.Main) {
+                        fontSizeSp = loadedSp
+                        terminalCols = loadedCols
+                        terminalRows = loadedRows
+                        vibrationEnabled = loadedVibrate
+                        rawPtyRecording = loadedRawIo
+                        themeAppearance = loadedAppearance
+                        terminalViewRef?.setThemeAppearance(loadedAppearance)
+                        terminalViewRef?.setFontSizeSp(loadedSp)
+                    }
+                }
+                if (!resetContainer && RootfsInstaller.needsInstallOrBootstrap(context.filesDir)) {
+                    withContext(Dispatchers.Main) { isHeavyBootWork = true }
+                }
+                if (resetContainer) performResetOnIo() else RootfsInstaller.ensureInstalled(context) { updateBootStatus(it) }
                 updateBootStatus("正在启动 marks-rootd 守护进程...")
                 check(RootDaemonManager.ensureDaemonRunning(context)) { "marks-rootd 未能在 rootd.sock 上正常响应" }
                 lifecycleManager.ensureInitialSession(terminalCols, terminalRows, pendingFocusSessionId)
                 pendingFocusSessionId = null
                 val records = lifecycleManager.snapshotRecords()
+                val recById = records.associateBy { it.id }
+                sessionMap.keys.toList().forEach { sid ->
+                    val existing = sessionMap[sid]
+                    val rec = recById[sid]
+                    if (existing == null || rec == null || sessionUuidMap[sid] != rec.uuid || !existing.isSocketAlive()) {
+                        sessionMap.remove(sid)?.let { runCatching { it.close() } }
+                        sessionUuidMap.remove(sid)
+                    }
+                }
                 records.forEach { rec -> attachSessionWithRecovery(rec.id, rec.uuid, rec.byteSeq) }
             }
             syncUiSessions()
             activeSessionId?.let { terminalViewRef?.attachSession(sessionMap[it]) }
             updateForegroundNotification()
+            isHeavyBootWork = false
             isReady = true
-            bootState = AppBootState.READY
             pendingDebugView?.let { v -> pendingDebugView = null; applyDebugView(v) }
             pendingDebugAction?.let { a -> pendingDebugAction = null; scope.launch(Dispatchers.IO) { DebugSelfTestRunner.run(context, this@TerminalAppState, a) } }
         } catch (t: Throwable) {
-            bootState = AppBootState.ERROR
+            MarksLog.e("TerminalAppState", "startOrReconnectLocked failed", t)
+            isHeavyBootWork = false
             bootError = t.message ?: t.javaClass.simpleName
         }
     }
 
-    private suspend fun performResetOnIo(resetKind: ContainerResetKind) {
+    private suspend fun performResetOnIo() {
         closeAllLocalSessions(); lifecycleManager.clearAllLocal()
         withContext(Dispatchers.Main) { sessionItems.clear(); activeSessionId = null }
-        when (resetKind) {
-            ContainerResetKind.REBUILD_BASE -> RootfsInstaller.resetContainer(context, false) { updateBootStatus(it) }
-            ContainerResetKind.CLEAR_ALL -> RootfsInstaller.resetContainer(context, true) { updateBootStatus(it) }
-            ContainerResetKind.RESTORE_DEFAULT -> {
-                RootfsInstaller.gracefulStopDaemon(context, killSessions = true)
-                File(context.filesDir, ".marks-installed-version").writeText("0")
-                RootfsInstaller.ensureInstalled(context) { updateBootStatus(it) }
-            }
-        }
+        RootfsInstaller.resetContainer(context, clearPersist = true) { updateBootStatus(it) }
     }
 
-    private fun attachSessionWithRecovery(id: Int, uuid: String, daemonByteSeq: Long): GhosttySession? {
-        sessionMap[id]?.let { return it }
-        lifecycleManager.markAttaching(id)
-        var current = buildGhosttySession(id)
-        val result = scrollbackManager.attachWithRecovery(
-            session = GhosttyVtRecoverySession(current),
-            sockPath = sockPath,
+    private fun attachSessionWithRecovery(id: Int, uuid: String, daemonByteSeq: Long): GhosttySession? =
+        attachOrReuseSession(
+            id = id,
             uuid = uuid,
-            cols = terminalCols,
-            rows = terminalRows,
-            daemonByteSeq = daemonByteSeq,
-            resetForCleanFallback = {
-                current.close()
-                current = buildGhosttySession(id)
-                GhosttyVtRecoverySession(current)
+            sessionMap = sessionMap,
+            sessionUuidMap = sessionUuidMap,
+            isAlive = { it.isSocketAlive() },
+            closeSession = { it.close() },
+            attachNew = {
+                lifecycleManager.markAttaching(id)
+                var current = buildGhosttySession(id)
+                val result = scrollbackManager.attachWithRecovery(
+                    session = GhosttyVtRecoverySession(current),
+                    sockPath = sockPath,
+                    uuid = uuid,
+                    cols = terminalCols,
+                    rows = terminalRows,
+                    daemonByteSeq = daemonByteSeq,
+                    resetForCleanFallback = {
+                        current.close()
+                        current = buildGhosttySession(id)
+                        GhosttyVtRecoverySession(current)
+                    },
+                )
+                if (result.attached) {
+                    current
+                } else {
+                    current.close()
+                    null
+                }
             },
+            onAttached = { lifecycleManager.markAttached(it) },
+            onDetached = { lifecycleManager.markDetached(it) },
         )
-        if (result.attached) {
-            sessionMap[id] = current
-            lifecycleManager.markAttached(id)
-            return current
-        }
-        current.close()
-        lifecycleManager.markDetached(id)
-        return null
-    }
 
     private fun buildGhosttySession(id: Int): GhosttySession {
         val session = GhosttySession(id, terminalCols, terminalRows)
+        session.setColors(themeAppearance)
+        if (MarksDiagnostics.isRawPtyRecordingEnabled()) {
+            session.setRawIoLogPath(MarksDiagnostics.ptyIoLogFile(id)?.absolutePath)
+        }
         return session.apply {
             onTitleChanged = { t -> scope.launch(Dispatchers.Main) { lifecycleManager.updateMetadata(id) { it.copy(oscTitle = t) }; syncUiSessions() } }
             onPwdChanged = { p -> val c = parseOscPwd(p); scope.launch(Dispatchers.Main) { lifecycleManager.updateMetadata(id) { it.copy(cwd = c) }; syncUiSessions() } }
@@ -374,7 +541,7 @@ class TerminalAppState(
             val health = runCatching { RootDaemonManager.queryHealth(sockPath) }.getOrNull()
             if (health == null) {
                 withContext(Dispatchers.Main) {
-                    if (isReady && !isContainerBusy) startOrReconnect(null)
+                    if (isReady && !isContainerBusy) startOrReconnect(resetContainer = false)
                 }
                 return@launch
             }
@@ -417,7 +584,6 @@ class TerminalAppState(
         val cur = sessionMap[id]
         if (cur != null && cur.isSocketAlive()) {
             terminalViewRef?.attachSession(cur)
-            searchController.refreshHighlights(activeSearchBackend())
             return
         }
         val rec = lifecycleManager.getRecord(id)
@@ -444,14 +610,12 @@ class TerminalAppState(
                                 terminalViewRef?.attachSession(fresh)
                             }
                         }
-                        searchController.refreshHighlights(activeSearchBackend())
                     }
                     updateForegroundNotification()
                 }
             }
         } else {
             terminalViewRef?.attachSession(cur)
-            searchController.refreshHighlights(activeSearchBackend())
         }
     }
     fun focusSessionById(id: Int) { if (!isReady || !sessionMap.containsKey(id)) { pendingFocusSessionId = id; return }; selectSession(id) }
@@ -481,6 +645,7 @@ class TerminalAppState(
                 is SessionLifecycleEvent.LastSessionProtected -> showToast("至少保留一个会话")
                 is SessionLifecycleEvent.SessionKilled -> {
                     sessionMap.remove(id)?.close()
+                    sessionUuidMap.remove(id)
                     syncUiSessions()
                     activeSessionId?.let { terminalViewRef?.attachSession(sessionMap[it]) }
                     updateForegroundNotification()
@@ -491,12 +656,14 @@ class TerminalAppState(
         return evt
     }
 
-    fun refreshDrawerForegroundInfo() { scope.launch(Dispatchers.IO) { lifecycleManager.refreshForegroundInfo(); withContext(Dispatchers.Main) { syncUiSessions() } } }
+    fun refreshSessionForegroundInfo() { scope.launch(Dispatchers.IO) { lifecycleManager.refreshForegroundInfo(); withContext(Dispatchers.Main) { syncUiSessions() } } }
 
     fun onTerminalResized(c: Int, r: Int, wPx: Int, hPx: Int) {
         terminalCols = c; terminalRows = r
         val estRows = estimateGrid(context, fontSizeSp).second
-        if (r >= (estRows * 0.78f).toInt()) prefs.edit().putInt("full_cols", c).putInt("full_rows", r).apply()
+        if (r >= (estRows * 0.78f).toInt()) {
+            scope.launch(Dispatchers.IO) { prefs.edit().putInt("full_cols", c).putInt("full_rows", r).apply() }
+        }
         val aid = activeSessionId ?: return
         desiredPtyResize.set(PtyResizeSpec(aid, c, r, wPx, hPx))
         scope.launch(Dispatchers.IO) { flushPendingPtyResize() }
@@ -518,6 +685,7 @@ class TerminalAppState(
                     )
                 }
                 if (ok && desiredPtyResize.get() == null) {
+                    lifecycleManager.updateMetadata(spec.sessionId) { it.copy(cols = spec.cols, rows = spec.rows) }
                     withContext(Dispatchers.Main) {
                         terminalViewRef?.markPtySizeSynced(spec.sessionId, spec.cols, spec.rows)
                     }
@@ -540,23 +708,94 @@ class TerminalAppState(
     fun onViewportScrollChanged(offBottom: Boolean, isAltScreen: Boolean = false, scrollOffsetFromBottom: Int = if (offBottom) 1 else 0) {
         viewportState = scrollbackManager.evaluateViewport(viewportState, isAltScreen, scrollOffsetFromBottom)
         isScrolledOffBottom = !viewportState.viewportAtBottom
-        unreadScrollLines = viewportState.unreadLinesWhileScrolledUp
     }
     fun scrollToBottom() {
         terminalViewRef?.scrollToBottom()
         viewportState = scrollbackManager.onUserTypedOrJumpToBottom(viewportState)
-        isScrolledOffBottom = false; unreadScrollLines = 0
+        isScrolledOffBottom = false
     }
 
     fun updateStickyModifiers(ctrl: Boolean, alt: Boolean) { ctrlActive = ctrl; altActive = alt; terminalViewRef?.setStickyModifiers(ctrl, alt) }
     fun updateFontSize(sp: Float) {
-        fontSizeSp = sp.coerceIn(GhosttyTerminalView.MIN_FONT_SIZE_SP, GhosttyTerminalView.MAX_FONT_SIZE_SP)
-        prefs.edit().putFloat("font_size_sp", fontSizeSp).apply()
+        val clamped = sp.coerceIn(GhosttyTerminalView.MIN_FONT_SIZE_SP, GhosttyTerminalView.MAX_FONT_SIZE_SP)
+        fontSizeSp = clamped
+        scope.launch(Dispatchers.IO) { prefs.edit().putFloat("font_size_sp", clamped).apply() }
     }
     fun adjustFontSize(delta: Float) {
         val next = (fontSizeSp + delta).coerceIn(GhosttyTerminalView.MIN_FONT_SIZE_SP, GhosttyTerminalView.MAX_FONT_SIZE_SP)
         updateFontSize(next)
         terminalViewRef?.setFontSizeSp(next)
+    }
+    fun resetFontSizeToDefault() {
+        val target = initialAdaptiveFontSizeSp.coerceIn(
+            GhosttyTerminalView.MIN_FONT_SIZE_SP,
+            GhosttyTerminalView.MAX_FONT_SIZE_SP,
+        )
+        updateFontSize(target)
+        terminalViewRef?.setFontSizeSp(target)
+    }
+    private fun applyAppearance(next: ThemeAppearance, refreshVtColors: Boolean) {
+        themeAppearance = next
+        terminalViewRef?.setThemeAppearance(next)
+        if (refreshVtColors) {
+            sessionMap.values.forEach { runCatching { it.setColors(next) } }
+            terminalViewRef?.refreshColors()
+        }
+    }
+
+    fun selectTheme(theme: TerminalTheme) {
+        val next = themeAppearance.copy(
+            theme = theme,
+            cursorShape = theme.defaultCursorShape,
+            cursorEffect = theme.defaultCursorEffect,
+        )
+        if (next == themeAppearance) return
+        applyAppearance(next, refreshVtColors = true)
+        scope.launch(Dispatchers.IO) {
+            prefs.edit()
+                .putString(KEY_SELECTED_THEME, theme.id)
+                .putString(KEY_CURSOR_SHAPE, next.cursorShape.id)
+                .putString(KEY_CURSOR_EFFECT, next.cursorEffect.id)
+                .apply()
+        }
+    }
+
+    fun selectCursorShape(shape: CursorShape) {
+        if (shape == themeAppearance.cursorShape) return
+        val next = themeAppearance.copy(cursorShape = shape)
+        applyAppearance(next, refreshVtColors = true)
+        scope.launch(Dispatchers.IO) {
+            prefs.edit().putString(KEY_CURSOR_SHAPE, shape.id).apply()
+        }
+    }
+
+    fun selectCursorEffect(effect: CursorEffect) {
+        if (effect == themeAppearance.cursorEffect) return
+        val next = themeAppearance.copy(cursorEffect = effect)
+        applyAppearance(next, refreshVtColors = false)
+        scope.launch(Dispatchers.IO) {
+            prefs.edit().putString(KEY_CURSOR_EFFECT, effect.id).apply()
+        }
+    }
+
+    fun setPureBlackOled(enabled: Boolean) {
+        if (enabled == themeAppearance.pureBlackOled) return
+        val next = themeAppearance.copy(pureBlackOled = enabled)
+        applyAppearance(next, refreshVtColors = true)
+        scope.launch(Dispatchers.IO) {
+            prefs.edit().putBoolean(KEY_PURE_BLACK_OLED, enabled).apply()
+        }
+    }
+    fun updateVibrationEnabled(enabled: Boolean) {
+        vibrationEnabled = enabled
+        scope.launch(Dispatchers.IO) {
+            BridgeClipboardAndInfo.setVibrateEnabled(context, enabled)
+        }
+    }
+    fun updateRawPtyRecording(enabled: Boolean) {
+        rawPtyRecording = enabled
+        MarksDiagnostics.setRawPtyRecordingEnabled(context, enabled)
+        refreshSettingsDiagnostics()
     }
     fun toggleSoftKeyboard() = terminalViewRef?.toggleSoftKeyboard()
     fun updateSelectionAnchor(anchor: SelectionAnchorRect) { selectionAnchor = anchor }
@@ -570,44 +809,55 @@ class TerminalAppState(
     }
     fun selectAllVisible() = terminalViewRef?.selectAllVisible()
     fun clearSelection() { terminalViewRef?.setDebugSelectionPreview(false); terminalViewRef?.clearSelection() }
-    fun clearTerminal() { terminalViewRef?.clearSelection(); activeSessionId?.let { sessionMap[it]?.writeBytes("\u001b[2J\u001b[H".toByteArray()) } }
     fun resetTerminal() { terminalViewRef?.clearSelection(); activeSessionId?.let { sessionMap[it]?.writeBytes("\u001bc".toByteArray()) } }
-    fun openSettings() { showContainerManage = false; showSettings = true }
-    fun openContainerManage() { showSettings = false; refreshBackups(); showContainerManage = true }
-    fun closeOverlays() { showSettings = false; showContainerManage = false }
-    fun rebuildBaseSystem() { closeOverlays(); startOrReconnect(ContainerResetKind.REBUILD_BASE) }
-    fun restoreDefaultEnv() { closeOverlays(); startOrReconnect(ContainerResetKind.RESTORE_DEFAULT) }
-    fun clearUserData() { closeOverlays(); startOrReconnect(ContainerResetKind.CLEAR_ALL) }
-    fun refreshBackups() { scope.launch(Dispatchers.IO) { val items = ContainerBackupManager.toUiItems(backupManager.listBackups()); withContext(Dispatchers.Main) { backupItems.clear(); backupItems.addAll(items) } } }
-    fun createBackup(fullPersist: Boolean) {
-        launchExclusiveContainerOp {
-            val res = withContext(Dispatchers.IO) {
-                runCatching { backupManager.createBackup(if (fullPersist) BackupScope.FULL_PERSIST else BackupScope.CONFIG_ONLY) }
+    fun openSettings() {
+        terminalViewRef?.hideSoftKeyboard()
+        showSettings = true
+        refreshSettingsDiagnostics()
+    }
+    fun closeOverlays() { showSettings = false; initialOpenThemeSettings = false; debugBootPreview = null }
+    fun refreshSettingsDiagnostics() {
+        scope.launch(Dispatchers.IO) {
+            val summary = MarksDiagnostics.buildLogsSummary()
+            val rootdOk = RootDaemonManager.ping(sockPath)
+            val bridgeOk = TerminalForegroundService.isBridgeListening
+            val rawEnabled = MarksDiagnostics.isRawPtyRecordingEnabled()
+            val vibrateOn = BridgeClipboardAndInfo.isVibrateEnabled(context)
+            withContext(Dispatchers.Main) {
+                logsSummary = summary
+                isRootdHealthy = rootdOk
+                isBridgeListeningUi = bridgeOk
+                rawPtyRecording = rawEnabled
+                vibrationEnabled = vibrateOn
             }
-            refreshBackups()
-            showToast(res.fold({ "已创建备份 ${it.id}" }, { "备份失败: ${it.message}" }))
         }
     }
-    fun verifyBackup(id: String) { scope.launch(Dispatchers.IO) { val r = backupManager.verifyBackup(id); withContext(Dispatchers.Main) { showToast(r.reason) } } }
-    fun restoreBackup(id: String) {
-        closeOverlays()
-        launchExclusiveContainerOp {
-            isReady = false
-            bootError = null
-            bootState = AppBootState.RESTORING
-            updateBootStatus("正在校验并恢复备份 $id...")
-            val r = withContext(Dispatchers.IO) { backupManager.restoreBackup(id) }
-            showToast(r.message)
-            refreshBackups()
-            startOrReconnectLocked(null)
+    fun clearDiagnosticLogs() {
+        scope.launch(Dispatchers.IO) {
+            val dir = MarksDiagnostics.logsDir() ?: File(resolvedFilesDir, "logs")
+            val handler = LogsBridgeHandler(
+                logsDirProvider = { dir },
+                isRawIoEnabled = { MarksDiagnostics.isRawPtyRecordingEnabled() },
+                setRawIoEnabled = { MarksDiagnostics.setRawPtyRecordingEnabled(context, it) },
+                ptyStatsProvider = { MarksDiagnostics.collectPtyStats() },
+                flushLogs = { MarksDiagnostics.flushSync(500L) },
+            )
+            val ok = runCatching { handler.handleCli(listOf("clear", "all")) }.isSuccess
+            val summary = MarksDiagnostics.buildLogsSummary()
+            withContext(Dispatchers.Main) {
+                logsSummary = summary
+                showToast(if (ok) "已清理诊断日志" else "清理诊断日志失败")
+            }
         }
     }
-    fun openSearch() = searchController.open(activeSearchBackend())
-    fun updateSearchQuery(q: String) { searchController.updateQuery(q, activeSearchBackend()) }
-    fun toggleSearchCaseSensitive() { searchController.toggleCaseSensitive(activeSearchBackend()) }
-    fun stepSearchMatch(nextOlder: Boolean) { searchController.stepMatch(nextOlder, activeSearchBackend()); terminalViewRef?.refreshFrame(forceFull = true) }
-    fun closeSearch() = searchController.close(activeSearchBackend())
-    fun saveAllSnapshotsAsync() { scope.launch(Dispatchers.IO) { saveAllSnapshotsNow() } }
+    fun resetUbuntuContainer() { closeOverlays(); startOrReconnect(resetContainer = true) }
+
+    fun saveAllSnapshotsForStop(waitTimeoutMs: Long = 450L) {
+        val job = snapshotSaveScope.launch { saveAllSnapshotsNow() }
+        runBlocking {
+            withTimeoutOrNull(waitTimeoutMs) { job.join() }
+        }
+    }
 
     suspend fun saveAllSnapshotsNow(): Int = withContext(Dispatchers.IO) {
         snapshotIoMutex.withLock {
@@ -616,11 +866,20 @@ class TerminalAppState(
             var count = 0
             lifecycleManager.snapshotRecords().filter { it.isAlive }.forEach { rec ->
                 val gs = sessionMap[rec.id] ?: return@forEach
+                if (!gs.isSocketAlive()) return@forEach
                 scrollbackManager.maybeCompressIncremental(GhosttyVtRecoverySession(gs))
                 val payload = gs.encodeSnapshot() ?: return@forEach
                 if (lifecycleManager.getRecord(rec.id)?.isAlive != true) return@forEach
                 val seq = seqById[rec.id] ?: rec.byteSeq
-                if (scrollbackManager.saveSnapshot(rec.uuid, terminalCols, terminalRows, seq, payload)) count++
+                val (snapCols, snapRows) = resolveSnapshotDims(
+                    sessionCols = gs.currentCols,
+                    sessionRows = gs.currentRows,
+                    recordCols = rec.cols,
+                    recordRows = rec.rows,
+                    fallbackCols = terminalCols,
+                    fallbackRows = terminalRows,
+                )
+                if (scrollbackManager.saveSnapshot(rec.uuid, snapCols, snapRows, seq, payload)) count++
             }
             if (daemonList.isNotEmpty()) {
                 val liveUuids = daemonList
@@ -634,31 +893,44 @@ class TerminalAppState(
     }
 
     fun applyDebugView(view: String?) {
-        if (view.isNullOrBlank()) return
+        if (!BuildConfig.DEBUG || view.isNullOrBlank()) return
         if (!isReady) { pendingDebugView = view; return }
         when (view) {
-            "main" -> { onDrawerToggle(false); closeOverlays(); closeSearch(); terminalViewRef?.setDebugSelectionPreview(false); terminalViewRef?.clearSelection() }
-            "drawer" -> { closeOverlays(); terminalViewRef?.setDebugSelectionPreview(false); refreshDrawerForegroundInfo(); onDrawerToggle(true) }
-            "settings" -> { onDrawerToggle(false); terminalViewRef?.setDebugSelectionPreview(false); openSettings() }
-            "container" -> { onDrawerToggle(false); terminalViewRef?.setDebugSelectionPreview(false); openContainerManage() }
-            "select" -> { onDrawerToggle(false); closeOverlays(); terminalViewRef?.setDebugSelectionPreview(true) }
-            "search" -> { onDrawerToggle(false); closeOverlays(); openSearch() }
+            "main" -> { debugBootPreview = null; closeOverlays(); terminalViewRef?.setDebugSelectionPreview(false); terminalViewRef?.clearSelection() }
+            "settings" -> { debugBootPreview = null; initialOpenThemeSettings = false; terminalViewRef?.setDebugSelectionPreview(false); openSettings() }
+            "theme_settings" -> { debugBootPreview = null; terminalViewRef?.setDebugSelectionPreview(false); initialOpenThemeSettings = true; openSettings() }
+            "theme_midnight" -> { debugBootPreview = null; closeOverlays(); terminalViewRef?.setDebugSelectionPreview(false); setPureBlackOled(false); selectTheme(TerminalTheme.MIDNIGHT) }
+            "theme_tokyo" -> { debugBootPreview = null; closeOverlays(); terminalViewRef?.setDebugSelectionPreview(false); setPureBlackOled(false); selectTheme(TerminalTheme.TOKYO_NIGHT) }
+            "theme_tokyo_oled" -> { debugBootPreview = null; closeOverlays(); terminalViewRef?.setDebugSelectionPreview(false); selectTheme(TerminalTheme.TOKYO_NIGHT); setPureBlackOled(true) }
+            "theme_paper" -> { debugBootPreview = null; closeOverlays(); terminalViewRef?.setDebugSelectionPreview(false); setPureBlackOled(false); selectTheme(TerminalTheme.PAPER) }
+            "select" -> { debugBootPreview = null; closeOverlays(); terminalViewRef?.setDebugSelectionPreview(true) }
+            "boot" -> { closeOverlays(); debugBootPreview = "loading" }
+            "boot_error" -> { closeOverlays(); debugBootPreview = "error" }
         }
     }
 
     fun queueDebugAction(action: String?) {
-        if (action.isNullOrBlank()) return
+        if (!BuildConfig.DEBUG || action.isNullOrBlank()) return
         if (!isReady) { pendingDebugAction = action; return }
         scope.launch(Dispatchers.IO) { DebugSelfTestRunner.run(context, this@TerminalAppState, action) }
     }
 
-    fun copySharedText(text: String) { copyTextToClipboard(text); showToast("已复制分享内容到剪贴板") }
     fun showToast(msg: String) { toastMessage = msg; toastJob?.cancel(); toastJob = scope.launch { delay(1400L); toastMessage = null } }
-    fun dispose() = closeAllLocalSessions()
+    fun dispose() {
+        unregisterRawIoListener()
+        MarksDiagnostics.registerPtyStatsProvider { emptyList() }
+        closeAllLocalSessions()
+    }
 
-    private fun activeSearchBackend(): GhosttySearchBackend? = activeSessionId?.let { sessionMap[it] }?.let(::GhosttySearchBackend)
+    private fun applyRawIoRecordingToActiveSessions(enabled: Boolean) {
+        sessionMap.forEach { (sid, gs) ->
+            val path = if (enabled) MarksDiagnostics.ptyIoLogFile(sid)?.absolutePath else null
+            runCatching { gs.setRawIoLogPath(path) }
+        }
+    }
+
     private fun syncUiSessions() { sessionItems.clear(); sessionItems.addAll(lifecycleManager.toUiItems()); activeSessionId = lifecycleManager.activeSessionId }
-    private fun closeAllLocalSessions() { sessionMap.values.forEach { it.close() }; sessionMap.clear() }
+    private fun closeAllLocalSessions() { sessionMap.values.forEach { it.close() }; sessionMap.clear(); sessionUuidMap.clear() }
     private fun updateBootStatus(msg: String) { scope.launch(Dispatchers.Main) { bootStatus = msg } }
     private fun updateForegroundNotification() = TerminalForegroundService.updateStatus(context, sessionItems.count { it.alive }, "Ubuntu 26.04 LTS 运行中")
     private fun copyTextToClipboard(text: String) { (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(ClipData.newPlainText("MarkS", text)) }
@@ -676,14 +948,23 @@ class TerminalAppState(
     private fun parseOscPwd(raw: String): String = if (raw.isBlank()) "/root" else if (raw.startsWith("file://")) runCatching { URI(raw).path }.getOrNull()?.ifBlank { "/root" } ?: raw else raw
 
     companion object {
+        private const val KEY_SELECTED_THEME = "terminal_theme_id"
+        private const val KEY_CURSOR_SHAPE = "terminal_cursor_shape"
+        private const val KEY_CURSOR_EFFECT = "terminal_cursor_effect"
+        private const val KEY_PURE_BLACK_OLED = "terminal_pure_black_oled"
         @Suppress("DEPRECATION")
-        private fun initAndResolveFontSize(ctx: Context, prefs: android.content.SharedPreferences): Float {
+        private fun computeAdaptiveDefaultFontSize(ctx: Context): Float {
             val dm = ctx.resources.displayMetrics
-            val adaptiveDefault = GhosttyTerminalView.computeAdaptiveDefaultFontSizeSp(
+            return GhosttyTerminalView.computeAdaptiveDefaultFontSizeSp(
                 widthPx = dm.widthPixels,
                 density = dm.density,
                 scaledDensity = dm.scaledDensity,
             )
+        }
+
+        @Suppress("DEPRECATION")
+        private fun initAndResolveFontSize(ctx: Context, prefs: android.content.SharedPreferences): Float {
+            val adaptiveDefault = computeAdaptiveDefaultFontSize(ctx)
             val savedSp = if (prefs.contains("font_size_sp")) prefs.getFloat("font_size_sp", adaptiveDefault) else null
             val migratedV3 = prefs.getBoolean("font_size_migrated_v3", false)
             val (resolvedSp, didMigrate) = resolveInitialFontSizeSp(savedSp, migratedV3, adaptiveDefault)

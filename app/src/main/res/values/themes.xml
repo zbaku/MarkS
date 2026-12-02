@@ -3,6 +3,8 @@
     <style name="Theme.MarkS" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#FF000000</item>
         <item name="android:statusBarColor">#FF000000</item>
-        <item name="android:navigationBarColor">#FF0E0F12</item>
+        <item name="android:navigationBarColor">#FF000000</item>
+        <item name="android:windowSplashScreenBackground">#FF000000</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_marks</item>
     </style>
 </resources>

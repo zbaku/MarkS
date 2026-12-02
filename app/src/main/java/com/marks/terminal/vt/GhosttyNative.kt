@@ -138,10 +138,6 @@ object GhosttyNative {
     const val PROGRAM_STATUS_ERROR = 4
     const val PROGRAM_STATUS_CLEAR = 5
 
-    const val SEARCH_STATUS_RUNNING = 0
-    const val SEARCH_STATUS_FEED_REQUIRED = 1
-    const val SEARCH_STATUS_COMPLETE = 2
-
     const val COMPRESS_UNSUPPORTED = 0
     const val COMPRESS_PENDING = 1
     const val COMPRESS_COMPLETE = 2
@@ -171,6 +167,15 @@ object GhosttyNative {
     @JvmStatic external fun nativeFeedBytes(handle: Long, data: ByteArray, offset: Int, len: Int)
     @JvmStatic external fun nativeWriteBytes(handle: Long, data: ByteArray): Boolean
     @JvmStatic external fun nativeResize(handle: Long, cols: Int, rows: Int, cellW: Int, cellH: Int)
+    /** Applies a full 256-color palette (or 16-color base), foreground/background/cursor ARGB colors, and default cursor style. */
+    @JvmStatic external fun nativeSetColors(
+        handle: Long,
+        palette: IntArray,
+        fg: Int,
+        bg: Int,
+        cursor: Int,
+        cursorStyle: Int,
+    ): Boolean
     @JvmStatic external fun nativeUpdateAndPackSnapshot(handle: Long, directBuf: ByteBuffer, forceFull: Boolean): Int
     @JvmStatic external fun nativeEncodeSnapshot(handle: Long): ByteArray?
     @JvmStatic external fun nativeRestoreSnapshot(handle: Long, data: ByteArray): Boolean
@@ -220,11 +225,8 @@ object GhosttyNative {
     @JvmStatic external fun nativeSelectRange(handle: Long, startCol: Int, startRow: Int, endCol: Int, endRow: Int): Boolean
     @JvmStatic external fun nativeIsRenderHeld(handle: Long): Boolean
 
-    @JvmStatic external fun nativeSearchStart(handle: Long, query: String?, caseSensitive: Boolean): Boolean
-    @JvmStatic external fun nativeSearchStep(handle: Long): IntArray?
-    @JvmStatic external fun nativeSearchSelect(handle: Long, nextOlder: Boolean): IntArray?
-    @JvmStatic external fun nativeSearchGetViewportMatches(handle: Long): IntArray?
-    @JvmStatic external fun nativeSearchClear(handle: Long)
+    @JvmStatic external fun nativeGetIoStats(handle: Long): LongArray?
+    @JvmStatic external fun nativeSetIoLogConfig(handle: Long, path: String?, maxBytes: Long): Boolean
 
     @JvmStatic external fun nativeBindUnixServerSocket(path: String, mode: Int): Int
 }
